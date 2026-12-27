@@ -4,6 +4,7 @@ import 'dart:ui' show Color, Offset;
 import 'package:flutter/foundation.dart' show immutable;
 
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 
@@ -12,6 +13,7 @@ enum SyncMessageType {
   strokeStart('stroke_start'),
   strokePointsDelta('stroke_points_delta'),
   strokeEnd('stroke_end'),
+  fillOperation('fill_operation'),
   layerUpdate('layer_update'),
   undo('undo'),
   redo('redo'),
@@ -233,6 +235,22 @@ class SyncMessage {
     );
   }
 
+  /// Creates a `fill_operation` message carrying a flood-fill seed & color.
+  factory SyncMessage.fillOperation({
+    required String roomCode,
+    required String senderId,
+    required FillOperation fill,
+    int? timestamp,
+  }) {
+    return SyncMessage(
+      type: SyncMessageType.fillOperation,
+      roomCode: roomCode,
+      senderId: senderId,
+      timestamp: timestamp ?? DateTime.now().microsecondsSinceEpoch,
+      payload: <String, dynamic>{'fill': fill.toJson()},
+    );
+  }
+
   /// Creates a `layer_update` message for layer create, delete, reorder, or
   /// property changes (opacity, visibility, lock, rename, template).
   factory SyncMessage.layerUpdate({
@@ -324,6 +342,8 @@ class SyncMessage {
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
     Set<String> hiddenStrokeIds = const <String>{},
+    List<FillOperation> fills = const <FillOperation>[],
+    Set<String> hiddenFillIds = const <String>{},
     int? timestamp,
   }) {
     return SyncMessage(
@@ -339,6 +359,10 @@ class SyncMessage {
             .map<Map<String, dynamic>>((Stroke s) => s.toJson())
             .toList(growable: false),
         'hiddenStrokeIds': hiddenStrokeIds.toList(growable: false),
+        'fills': fills
+            .map<Map<String, dynamic>>((FillOperation f) => f.toJson())
+            .toList(growable: false),
+        'hiddenFillIds': hiddenFillIds.toList(growable: false),
       },
     );
   }
@@ -497,6 +521,38 @@ class SyncMessage {
   /// Extracts hidden stroke tombstone IDs from `full_state_sync`.
   Set<String> get hiddenStrokeIdsPayload {
     final Object? raw = payload['hiddenStrokeIds'];
+    if (raw is! List) {
+      return const <String>{};
+    }
+    return raw.map<String>((dynamic item) => item as String).toSet();
+  }
+
+  /// Extracts [FillOperation] from `fill_operation` payloads.
+  FillOperation? get fillPayload {
+    final Object? raw = payload['fill'];
+    if (raw is! Map) {
+      return null;
+    }
+    return FillOperation.fromJson(Map<String, dynamic>.from(raw));
+  }
+
+  /// Extracts [FillOperation] list from `full_state_sync`.
+  List<FillOperation> get fillsPayload {
+    final Object? raw = payload['fills'];
+    if (raw is! List) {
+      return const <FillOperation>[];
+    }
+    return raw
+        .map<FillOperation>(
+          (dynamic item) =>
+              FillOperation.fromJson(Map<String, dynamic>.from(item as Map)),
+        )
+        .toList(growable: false);
+  }
+
+  /// Extracts hidden fill tombstone IDs from `full_state_sync`.
+  Set<String> get hiddenFillIdsPayload {
+    final Object? raw = payload['hiddenFillIds'];
     if (raw is! List) {
       return const <String>{};
     }

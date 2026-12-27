@@ -31,6 +31,7 @@ class Stroke {
     BrushType? brushType,
     bool? isEraser,
     this.opacity = 1.0,
+    this.clipToAlpha = false,
     required this.timestamp,
   }) : assert(baseWidth > 0.0),
        assert(opacity >= 0.0 && opacity <= 1.0),
@@ -75,6 +76,7 @@ class Stroke {
       brushType: resolvedBrushType,
       isEraser: resolvedIsEraser,
       opacity: resolvedOpacity,
+      clipToAlpha: (json['clipToAlpha'] as bool?) ?? false,
       timestamp: (json['timestamp'] as num).toInt(),
     );
   }
@@ -147,6 +149,10 @@ class Stroke {
   /// Stroke opacity in the range `[0.0, 1.0]`.
   final double opacity;
 
+  /// When `true`, this stroke was drawn while the target layer had `alphaLock`
+  /// active and paints only over existing opaque pixels (`BlendMode.srcATop`).
+  final bool clipToAlpha;
+
   /// Stroke creation timestamp in microseconds since Unix epoch.
   final int timestamp;
 
@@ -166,6 +172,7 @@ class Stroke {
     BrushType? brushType,
     bool? isEraser,
     double? opacity,
+    bool? clipToAlpha,
     int? timestamp,
   }) {
     final BrushType nextBrushType = brushType ?? this.brushType;
@@ -182,6 +189,7 @@ class Stroke {
       brushType: nextBrushType,
       isEraser: nextIsEraser,
       opacity: opacity ?? this.opacity,
+      clipToAlpha: clipToAlpha ?? this.clipToAlpha,
       timestamp: timestamp ?? this.timestamp,
     );
   }
@@ -200,6 +208,7 @@ class Stroke {
       'brushType': brushType.toJson(),
       'isEraser': isEraser,
       'opacity': opacity,
+      'clipToAlpha': clipToAlpha,
       'timestamp': timestamp,
     };
   }
@@ -219,6 +228,7 @@ class Stroke {
         other.brushType == brushType &&
         other.isEraser == isEraser &&
         other.opacity == opacity &&
+        other.clipToAlpha == clipToAlpha &&
         other.timestamp == timestamp;
   }
 
@@ -233,6 +243,7 @@ class Stroke {
     brushType,
     isEraser,
     opacity,
+    clipToAlpha,
     timestamp,
   );
 

@@ -21,16 +21,21 @@ import 'package:flutter/widgets.dart';
 
 import '../models/brush_type.dart';
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../models/symmetry_mode.dart';
 import '../state/layer_manager.dart';
 import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
+import 'fill_image_cache.dart';
+import 'flood_fill.dart';
 import 'pressure_normalizer.dart';
 import 'quick_shape_detector.dart';
 import 'reference_image_cache.dart';
 import 'stroke_painter.dart';
 import 'stroke_stabilizer.dart';
+import 'symmetry_engine.dart';
 import 'viewport_math.dart';
 
 /// Full-featured local drawing canvas optimized for Android tablets with
@@ -54,6 +59,7 @@ class DrawingCanvas extends StatefulWidget {
     this.transformationController,
     this.layerManager,
     this.referenceImageCache,
+    this.fillImageCache,
     this.pressureNormalizer = const PressureNormalizer(),
     this.stylusOnly = true,
     this.authorId = 'local-user',
@@ -65,6 +71,10 @@ class DrawingCanvas extends StatefulWidget {
     this.quickShapeEnabled = true,
     this.quickShapeHoldDuration = const Duration(milliseconds: 450),
     this.eyedropperActive = false,
+    this.fillToolActive = false,
+    this.fillTolerance = 0.18,
+    this.symmetryMode = SymmetryMode.off,
+    this.radialAxes = 6,
     this.backgroundColor = const Color(0xFFFAFAFA),
     this.minScale = 0.5,
     this.maxScale = 5.0,
@@ -72,6 +82,7 @@ class DrawingCanvas extends StatefulWidget {
     this.onStrokePointAppended,
     this.onStrokeCompleted,
     this.onStrokeCancelled,
+    this.onFillCompleted,
     this.onQuickShapeSnapped,
     this.onColorPicked,
     this.onCursorMoved,
@@ -96,6 +107,9 @@ class DrawingCanvas extends StatefulWidget {
 
   /// Optional decoded image cache for imported reference image layers.
   final ReferenceImageCache? referenceImageCache;
+
+  /// Optional decoded texture cache for flood-fill operations.
+  final FillImageCache? fillImageCache;
 
   /// Normalizer mapping raw stylus pressure to normalized pressure and widths.
   final PressureNormalizer pressureNormalizer;
@@ -133,6 +147,19 @@ class DrawingCanvas extends StatefulWidget {
   /// instead of drawing strokes.
   final bool eyedropperActive;
 
+  /// When `true`, pointer taps execute a fast scanline flood fill off the UI
+  /// isolate instead of drawing freehand strokes.
+  final bool fillToolActive;
+
+  /// Color tolerance (`0.0..1.0`) for flood-fill operations.
+  final double fillTolerance;
+
+  /// Mirror / radial symmetry drawing mode.
+  final SymmetryMode symmetryMode;
+
+  /// Axis count when [symmetryMode] is [SymmetryMode.radial].
+  final int radialAxes;
+
   /// Solid background color rendered beneath the stroke layers.
   final Color backgroundColor;
 
@@ -154,6 +181,9 @@ class DrawingCanvas extends StatefulWidget {
 
   /// Optional callback invoked when an in-progress stroke is cancelled.
   final ValueChanged<String>? onStrokeCancelled;
+
+  /// Optional callback invoked after a flood-fill operation completes.
+  final ValueChanged<FillOperation>? onFillCompleted;
 
   /// Optional callback fired when QuickShape snaps the active stroke.
   final ValueChanged<QuickShapeType>? onQuickShapeSnapped;
@@ -189,10 +219,14 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
 
   DrawingController? _ownedController;
   TransformationController? _ownedTransformController;
+  FillImageCache? _ownedFillCache;
 
   DrawingController get _controller => widget.controller ?? _ownedController!;
   TransformationController get _transformController =>
       widget.transformationController ?? _ownedTransformController!;
+  FillImageCache get _fillCache => widget.fillImageCache ?? _ownedFillCache!;
+
+  bool _fillBusy = false;
 
   int? _activeDrawingPointerId;
   PointerDeviceKind? _activeDrawingPointerKind;
@@ -236,6 +270,9 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     }
     if (widget.transformationController == null) {
       _ownedTransformController = TransformationController();
+    }
+    if (widget.fillImageCache == null) {
+      _ownedFillCache = FillImageCache();
     }
     _stabilizer = StrokeStabilizer(stabilization: widget.stabilization);
     _strokeRenderer = StrokeRenderer(
@@ -296,6 +333,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   void dispose() {
     _cancelQuickShapeTimer();
     _pictureCache.dispose();
+    _ownedFillCache?.dispose();
     _ownedController?.dispose();
     _ownedTransformController?.dispose();
     super.dispose();
@@ -533,6 +571,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       scenePosition: initialScenePos,
     );
 
+    final bool isAlphaLocked = manager?.activeLayer.alphaLock ?? false;
     _controller.startStroke(
       authorId: widget.authorId,
       layerId: manager?.activeLayerId ?? DrawingLayer.defaultLayerId,
@@ -541,6 +580,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       brushType: activeBrush,
       isEraser: isEraser,
       opacity: isEraser ? 1.0 : widget.opacity,
+      clipToAlpha: !isEraser && isAlphaLocked,
       initialPoint: initialPoint,
     );
 
@@ -555,12 +595,127 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     }
   }
 
+  Future<void> _performFloodFillAt(PointerDownEvent event) async {
+    if (_fillBusy) {
+      return;
+    }
+    final LayerManager? manager = widget.layerManager;
+    if (manager != null) {
+      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      if (reason != null) {
+        widget.onDrawBlocked?.call(reason);
+        return;
+      }
+    }
+
+    final RenderRepaintBoundary? boundary =
+        _captureBoundaryKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
+    if (boundary == null || !boundary.hasSize) {
+      return;
+    }
+
+    _fillBusy = true;
+    ui.Image? snapshot;
+    try {
+      final Size logicalSize = boundary.size;
+      // Cap raster working resolution at 1280px max dimension so scanline flood
+      // fill completes in ~10–25 ms off the UI thread even on 3K tablets.
+      final double maxDim = math.max(logicalSize.width, logicalSize.height);
+      final double captureRatio = maxDim > 1280.0 ? (1280.0 / maxDim) : 1.0;
+
+      snapshot = await boundary.toImage(pixelRatio: captureRatio);
+      final ByteData? byteData = await snapshot.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      final int imgWidth = snapshot.width;
+      final int imgHeight = snapshot.height;
+      snapshot.dispose();
+      snapshot = null;
+
+      if (byteData == null || !mounted) {
+        return;
+      }
+
+      final int seedX = (event.localPosition.dx * captureRatio).round().clamp(
+        0,
+        imgWidth - 1,
+      );
+      final int seedY = (event.localPosition.dy * captureRatio).round().clamp(
+        0,
+        imgHeight - 1,
+      );
+
+      final Color fillColor = Color(widget.strokeColor.toARGB32() | 0xFF000000);
+      final FloodFillOutput? output = await runFloodFillInIsolate(
+        FloodFillRequest(
+          referenceRgba: Uint8List.fromList(byteData.buffer.asUint8List()),
+          width: imgWidth,
+          height: imgHeight,
+          seedX: seedX,
+          seedY: seedY,
+          fillArgb: fillColor.toARGB32(),
+          tolerance: widget.fillTolerance,
+          dilatePixels: 1,
+        ),
+      );
+
+      if (output == null || !output.isNotEmpty || !mounted) {
+        return;
+      }
+
+      final Offset sceneSeed = _transformController.toScene(
+        event.localPosition,
+      );
+      final FillOperation fillOp = FillOperation(
+        id: FillOperation.generateId(),
+        layerId: manager?.activeLayerId ?? DrawingLayer.defaultLayerId,
+        authorId: widget.authorId,
+        x: sceneSeed.dx,
+        y: sceneSeed.dy,
+        color: fillColor,
+        tolerance: widget.fillTolerance,
+        opacity: widget.opacity,
+        timestamp: DateTime.now().microsecondsSinceEpoch,
+      );
+
+      final Matrix4 matrix = _transformController.value;
+      final double viewScale = ViewportMath.extractScale(matrix);
+      final Offset sceneOrigin = _transformController.toScene(Offset.zero);
+      final double pixelToScene = 1.0 / (captureRatio * viewScale);
+
+      await _fillCache.putFromOutput(
+        fillId: fillOp.id,
+        output: output,
+        pixelToSceneScale: pixelToScene,
+        sceneOrigin: sceneOrigin,
+      );
+
+      if (!mounted) {
+        return;
+      }
+      _controller.addFill(fillOp);
+      widget.onFillCompleted?.call(fillOp);
+    } catch (_) {
+      // Fail gracefully if boundary capture is unavailable.
+    } finally {
+      snapshot?.dispose();
+      _fillBusy = false;
+    }
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     // Eyedropper mode intercepts any pointer cleanly to sample pixel color.
     if (widget.eyedropperActive) {
       if (_eyedropperPointerId == null) {
         _beginEyedropperSampling(event);
       }
+      return;
+    }
+
+    // Paint bucket fill mode intercepts eligible drawing pointers cleanly.
+    if (widget.fillToolActive && _canPointerKindDraw(event)) {
+      _performFloodFillAt(event);
       return;
     }
 
@@ -797,6 +952,29 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       _resetDrawingPointer();
       if (committed != null) {
         widget.onStrokeCompleted?.call(committed);
+
+        // Generate real, serializable mirrored strokes when symmetry is active.
+        if (widget.symmetryMode != SymmetryMode.off) {
+          final RenderBox? box = context.findRenderObject() as RenderBox?;
+          final Size canvasSize = box?.size ?? Size.zero;
+          if (!canvasSize.isEmpty) {
+            final Offset center = Offset(
+              canvasSize.width * 0.5,
+              canvasSize.height * 0.5,
+            );
+            final List<Stroke> mirrored =
+                SymmetryEngine.generateMirroredStrokes(
+                  committed,
+                  mode: widget.symmetryMode,
+                  center: center,
+                  radialAxes: widget.radialAxes,
+                );
+            for (final Stroke mirrorStroke in mirrored) {
+              _controller.addStroke(mirrorStroke);
+              widget.onStrokeCompleted?.call(mirrorStroke);
+            }
+          }
+        }
       }
     }
 
@@ -914,6 +1092,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                           transformationController: _transformController,
                           layerManager: widget.layerManager,
                           referenceImageCache: widget.referenceImageCache,
+                          fillImageCache: _fillCache,
                           pictureCache: _pictureCache,
                           renderer: _strokeRenderer,
                         ),
@@ -928,6 +1107,8 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                           backgroundColor: widget.backgroundColor,
                           transformationController: _transformController,
                           layerManager: widget.layerManager,
+                          symmetryMode: widget.symmetryMode,
+                          radialAxes: widget.radialAxes,
                           renderer: _strokeRenderer,
                         ),
                       ),
@@ -936,6 +1117,18 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                 ),
               ),
             ),
+
+            // Subtle translucent symmetry axis guides (single Path, zero saveLayer)
+            if (widget.symmetryMode != SymmetryMode.off)
+              IgnorePointer(
+                child: CustomPaint(
+                  painter: SymmetryGuidePainter(
+                    symmetryMode: widget.symmetryMode,
+                    radialAxes: widget.radialAxes,
+                    transformationController: _transformController,
+                  ),
+                ),
+              ),
 
             // Live eyedropper color-loupe preview while sampling
             if (_eyedropperLoupePosition != null &&

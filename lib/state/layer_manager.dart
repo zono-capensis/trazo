@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show ChangeNotifier;
 
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
+import '../models/layer_blend_mode.dart';
 
 /// Reason why drawing/erasing is currently blocked on the active layer.
 enum LayerDrawBlockReason {
@@ -219,6 +220,37 @@ class LayerManager extends ChangeNotifier {
       return;
     }
     _layers[index] = _layers[index].copyWith(isLocked: isLocked);
+    notifyListeners();
+  }
+
+  /// Toggles alpha lock (`alphaLock`) on [layerId].
+  void toggleAlphaLock(String layerId) {
+    final DrawingLayer? target = getById(layerId);
+    if (target == null || target.isTemplateLayer) {
+      return;
+    }
+    setAlphaLock(layerId, !target.alphaLock);
+  }
+
+  /// Sets alpha lock (`alphaLock`) on [layerId].
+  void setAlphaLock(String layerId, bool alphaLock) {
+    final int index = _layers.indexWhere((DrawingLayer l) => l.id == layerId);
+    if (index < 0 ||
+        _layers[index].isTemplateLayer ||
+        _layers[index].alphaLock == alphaLock) {
+      return;
+    }
+    _layers[index] = _layers[index].copyWith(alphaLock: alphaLock);
+    notifyListeners();
+  }
+
+  /// Sets compositing [blendMode] on [layerId].
+  void setBlendMode(String layerId, LayerBlendMode blendMode) {
+    final int index = _layers.indexWhere((DrawingLayer l) => l.id == layerId);
+    if (index < 0 || _layers[index].blendMode == blendMode) {
+      return;
+    }
+    _layers[index] = _layers[index].copyWith(blendMode: blendMode);
     notifyListeners();
   }
 

@@ -3,9 +3,10 @@ import 'dart:math' show Random;
 import 'package:flutter/foundation.dart' show immutable;
 
 import 'canvas_template.dart';
+import 'layer_blend_mode.dart';
 
-/// An immutable canvas layer supporting visibility, locking, opacity, z-order,
-/// and optional template/reference metadata.
+/// An immutable canvas layer supporting visibility, locking, alpha lock,
+/// blend mode, opacity, z-order, and optional template/reference metadata.
 ///
 /// Fully JSON-serializable (`toJson`/`fromJson`) for future real-time sync.
 @immutable
@@ -16,6 +17,8 @@ class DrawingLayer {
     required this.name,
     this.isVisible = true,
     this.isLocked = false,
+    this.alphaLock = false,
+    this.blendMode = LayerBlendMode.normal,
     this.opacity = 1.0,
     required this.order,
     this.isTemplateLayer = false,
@@ -26,11 +29,16 @@ class DrawingLayer {
   /// Deserializes a [DrawingLayer] from a JSON map.
   factory DrawingLayer.fromJson(Map<String, dynamic> json) {
     final Object? rawTemplate = json['template'];
+    final Object? rawBlendMode = json['blendMode'];
     return DrawingLayer(
       id: json['id'] as String,
       name: json['name'] as String,
       isVisible: json['isVisible'] as bool,
       isLocked: json['isLocked'] as bool,
+      alphaLock: (json['alphaLock'] as bool?) ?? false,
+      blendMode: rawBlendMode is String
+          ? LayerBlendMode.fromJson(rawBlendMode)
+          : LayerBlendMode.normal,
       opacity: (json['opacity'] as num).toDouble().clamp(0.0, 1.0),
       order: (json['order'] as num).toInt(),
       isTemplateLayer: json['isTemplateLayer'] as bool,
@@ -81,6 +89,14 @@ class DrawingLayer {
   /// Whether drawing and erasing are prevented on this layer.
   final bool isLocked;
 
+  /// When `true`, new strokes on this layer only paint over pixels that already
+  /// have non-zero alpha (`BlendMode.srcATop`).
+  final bool alphaLock;
+
+  /// Compositing blend mode for this layer (`normal`, `multiply`, `screen`,
+  /// `overlay`, `add`).
+  final LayerBlendMode blendMode;
+
   /// Layer compositing opacity in `[0.0, 1.0]`.
   final double opacity;
 
@@ -104,6 +120,8 @@ class DrawingLayer {
     String? name,
     bool? isVisible,
     bool? isLocked,
+    bool? alphaLock,
+    LayerBlendMode? blendMode,
     double? opacity,
     int? order,
     bool? isTemplateLayer,
@@ -115,6 +133,8 @@ class DrawingLayer {
       name: name ?? this.name,
       isVisible: isVisible ?? this.isVisible,
       isLocked: isLocked ?? this.isLocked,
+      alphaLock: alphaLock ?? this.alphaLock,
+      blendMode: blendMode ?? this.blendMode,
       opacity: opacity ?? this.opacity,
       order: order ?? this.order,
       isTemplateLayer: isTemplateLayer ?? this.isTemplateLayer,
@@ -129,6 +149,8 @@ class DrawingLayer {
       'name': name,
       'isVisible': isVisible,
       'isLocked': isLocked,
+      'alphaLock': alphaLock,
+      'blendMode': blendMode.toJson(),
       'opacity': opacity,
       'order': order,
       'isTemplateLayer': isTemplateLayer,
@@ -146,6 +168,8 @@ class DrawingLayer {
         other.name == name &&
         other.isVisible == isVisible &&
         other.isLocked == isLocked &&
+        other.alphaLock == alphaLock &&
+        other.blendMode == blendMode &&
         other.opacity == opacity &&
         other.order == order &&
         other.isTemplateLayer == isTemplateLayer &&
@@ -158,6 +182,8 @@ class DrawingLayer {
     name,
     isVisible,
     isLocked,
+    alphaLock,
+    blendMode,
     opacity,
     order,
     isTemplateLayer,
@@ -167,7 +193,8 @@ class DrawingLayer {
   @override
   String toString() {
     return 'DrawingLayer(id: $id, name: $name, isVisible: $isVisible, '
-        'isLocked: $isLocked, opacity: $opacity, order: $order, '
+        'isLocked: $isLocked, alphaLock: $alphaLock, '
+        'blendMode: ${blendMode.name}, opacity: $opacity, order: $order, '
         'isTemplateLayer: $isTemplateLayer, template: $template)';
   }
 }

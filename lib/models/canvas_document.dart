@@ -4,6 +4,7 @@ import 'dart:math' show Random;
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
 import 'drawing_layer.dart';
+import 'fill_operation.dart';
 import 'stroke.dart';
 
 /// Lightweight index entry stored in `index.json` so the project gallery can
@@ -121,11 +122,13 @@ class CanvasDocument {
     required DateTime updatedAt,
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
+    List<FillOperation> fills = const <FillOperation>[],
     this.thumbnailPath,
   }) : createdAt = createdAt.toUtc(),
        updatedAt = updatedAt.toUtc(),
        layers = List<DrawingLayer>.unmodifiable(layers),
-       strokes = List<Stroke>.unmodifiable(strokes);
+       strokes = List<Stroke>.unmodifiable(strokes),
+       fills = List<FillOperation>.unmodifiable(fills);
 
   /// Creates a new empty [CanvasDocument] with a single default drawing layer.
   factory CanvasDocument.createEmpty({
@@ -158,6 +161,7 @@ class CanvasDocument {
   factory CanvasDocument.fromJson(Map<String, dynamic> json) {
     final List<dynamic> rawLayers = json['layers'] as List<dynamic>;
     final List<dynamic> rawStrokes = json['strokes'] as List<dynamic>;
+    final Object? rawFills = json['fills'];
 
     return CanvasDocument(
       id: json['id'] as String,
@@ -176,6 +180,15 @@ class CanvasDocument {
                 Stroke.fromJson(Map<String, dynamic>.from(item as Map)),
           )
           .toList(growable: false),
+      fills: rawFills is List
+          ? rawFills
+                .map<FillOperation>(
+                  (dynamic item) => FillOperation.fromJson(
+                    Map<String, dynamic>.from(item as Map),
+                  ),
+                )
+                .toList(growable: false)
+          : const <FillOperation>[],
       thumbnailPath: json['thumbnailPath'] as String?,
     );
   }
@@ -230,6 +243,9 @@ class CanvasDocument {
   /// Ordered list of committed visible strokes in this canvas.
   final List<Stroke> strokes;
 
+  /// Ordered list of committed flood-fill operations in this canvas.
+  final List<FillOperation> fills;
+
   /// Optional filesystem path to a thumbnail preview.
   final String? thumbnailPath;
 
@@ -253,6 +269,7 @@ class CanvasDocument {
     DateTime? updatedAt,
     List<DrawingLayer>? layers,
     List<Stroke>? strokes,
+    List<FillOperation>? fills,
     String? thumbnailPath,
     bool clearThumbnailPath = false,
   }) {
@@ -263,6 +280,7 @@ class CanvasDocument {
       updatedAt: updatedAt ?? this.updatedAt,
       layers: layers ?? this.layers,
       strokes: strokes ?? this.strokes,
+      fills: fills ?? this.fills,
       thumbnailPath: clearThumbnailPath
           ? null
           : (thumbnailPath ?? this.thumbnailPath),
@@ -281,6 +299,9 @@ class CanvasDocument {
           .toList(growable: false),
       'strokes': strokes
           .map<Map<String, dynamic>>((Stroke s) => s.toJson())
+          .toList(growable: false),
+      'fills': fills
+          .map<Map<String, dynamic>>((FillOperation f) => f.toJson())
           .toList(growable: false),
       'thumbnailPath': ?thumbnailPath,
     };
@@ -301,6 +322,7 @@ class CanvasDocument {
         other.updatedAt == updatedAt &&
         listEquals<DrawingLayer>(other.layers, layers) &&
         listEquals<Stroke>(other.strokes, strokes) &&
+        listEquals<FillOperation>(other.fills, fills) &&
         other.thumbnailPath == thumbnailPath;
   }
 
@@ -312,6 +334,7 @@ class CanvasDocument {
     updatedAt,
     Object.hashAll(layers),
     Object.hashAll(strokes),
+    Object.hashAll(fills),
     thumbnailPath,
   );
 

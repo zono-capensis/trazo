@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ChangeNotifier;
 
 import '../canvas/drawing_controller.dart';
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/layer_manager.dart';
@@ -228,6 +229,27 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     );
   }
 
+  /// Optional callback invoked when a remote [FillOperation] arrives so the
+  /// host screen can rasterize & cache its flood-fill texture off the UI thread.
+  void Function(FillOperation fill)? onRemoteFillReceived;
+
+  /// Broadcasts a `fill_operation` (or enqueues offline).
+  void notifyLocalFill(FillOperation fill) {
+    final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.fillOperation(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      fill: fill,
+    );
+    if (roomCode == null) {
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
+      return;
+    }
+    syncService.send(message);
+  }
+
   /// Broadcasts an `undo` operation scoped to [authorId] (or enqueues offline).
   void notifyLocalUndo({required String authorId, String? strokeId}) {
     final String? roomCode = _activeRoomCode;
@@ -316,6 +338,8 @@ class CanvasSyncCoordinator extends ChangeNotifier {
         layers: layerManager.layers,
         strokes: drawingController.history.timeline,
         hiddenStrokeIds: drawingController.history.hiddenStrokeIds,
+        fills: drawingController.history.fillTimeline,
+        hiddenFillIds: drawingController.history.hiddenFillIds,
       ),
     );
   }
@@ -393,6 +417,13 @@ class CanvasSyncCoordinator extends ChangeNotifier {
           );
         }
 
+      case SyncMessageType.fillOperation:
+        final FillOperation? fill = message.fillPayload;
+        if (fill != null) {
+          drawingController.history.recordFill(fill);
+          onRemoteFillReceived?.call(fill);
+        }
+
       case SyncMessageType.layerUpdate:
         _applyRemoteLayerMessage(message);
 
@@ -428,7 +459,12 @@ class CanvasSyncCoordinator extends ChangeNotifier {
         drawingController.history.applyFullState(
           strokes: message.strokesPayload,
           hiddenStrokeIds: message.hiddenStrokeIdsPayload,
+          fills: message.fillsPayload,
+          hiddenFillIds: message.hiddenFillIdsPayload,
         );
+        for (final FillOperation fill in message.fillsPayload) {
+          onRemoteFillReceived?.call(fill);
+        }
 
       case SyncMessageType.roomPresence:
         if (message.requestFullSyncPayload) {

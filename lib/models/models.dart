@@ -2,5 +2,8 @@ export 'brush_type.dart';
 export 'canvas_document.dart';
 export 'canvas_template.dart';
 export 'drawing_layer.dart';
+export 'fill_operation.dart';
+export 'layer_blend_mode.dart';
 export 'stroke.dart';
 export 'stroke_point.dart';
+export 'symmetry_mode.dart';

@@ -22,27 +22,29 @@ import 'package:flutter/widgets.dart'
 import '../models/brush_type.dart';
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
+import '../models/layer_blend_mode.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../models/symmetry_mode.dart';
 import '../state/layer_manager.dart';
 import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
+import 'fill_image_cache.dart';
 import 'pressure_normalizer.dart';
 import 'reference_image_cache.dart';
+import 'symmetry_engine.dart';
 import 'template_renderer.dart';
 
 /// Renders [Stroke]s by batching all points of each stroke into a single
 /// continuous C1 quadratic Bézier [Path] (zero per-segment draw-call loops,
-/// zero per-stroke `saveLayer`, and zero real-time blur filters) for smooth,
-/// memory-safe performance on high-refresh-rate Android tablets.
+/// zero per-stroke `saveLayer`, and zero real-time blur filters).
 class StrokeRenderer {
   /// Creates a [StrokeRenderer].
   const StrokeRenderer({
     this.pressureNormalizer = const PressureNormalizer(),
   });
 
-  /// Effective opacity scaling applied to marker strokes so highlighters
-  /// remain semi-transparent even at 100% user opacity.
   static const double _markerOpacityScale = 0.65;
 
   /// Pressure normalizer used to resolve stroke widths from stylus telemetry.
@@ -64,6 +66,7 @@ class StrokeRenderer {
       brushType: stroke.brushType,
       isEraser: stroke.isEraser,
       opacity: stroke.opacity * layerOpacity,
+      clipToAlpha: stroke.clipToAlpha,
       eraserFallbackColor: eraserFallbackColor,
     );
   }
@@ -78,6 +81,7 @@ class StrokeRenderer {
     BrushType brushType = BrushType.pen,
     required bool isEraser,
     double opacity = 1.0,
+    bool clipToAlpha = false,
     Color? eraserFallbackColor,
   }) {
     final int count = points.length;
@@ -106,6 +110,7 @@ class StrokeRenderer {
         color: color,
         brushType: effectiveBrush,
         opacity: clampedOpacity,
+        clipToAlpha: clipToAlpha,
         eraserFallbackColor: eraserFallbackColor,
       );
       return;
@@ -120,6 +125,7 @@ class StrokeRenderer {
           width: metrics.width,
           alpha: clampedOpacity,
           isEraser: false,
+          clipToAlpha: clipToAlpha,
           eraserFallbackColor: null,
         );
         canvas.drawPath(unifiedPath, paint);
@@ -134,15 +140,12 @@ class StrokeRenderer {
           width: metrics.width,
           alpha: markerAlpha,
           isEraser: false,
+          clipToAlpha: clipToAlpha,
           eraserFallbackColor: null,
         );
-        // Single unified Path guarantees uniform alpha with zero dark joints
-        // and zero `saveLayer` overhead.
         canvas.drawPath(unifiedPath, paint);
 
       case BrushType.pencil:
-        // Soft graphite dual-pass using the exact same single Path (no blur
-        // filter and no per-point drawCircle loops).
         final double graphiteDensity = _pencilAlphaForPressure(
           metrics.averagePressure,
         );
@@ -156,6 +159,7 @@ class StrokeRenderer {
           width: metrics.width * 1.28,
           alpha: effectiveAlpha * 0.26,
           isEraser: false,
+          clipToAlpha: clipToAlpha,
           eraserFallbackColor: null,
         );
         final Paint corePaint = _createStrokePaint(
@@ -163,6 +167,7 @@ class StrokeRenderer {
           width: math.max(0.8, metrics.width * 0.84),
           alpha: effectiveAlpha * 0.78,
           isEraser: false,
+          clipToAlpha: clipToAlpha,
           eraserFallbackColor: null,
         );
         canvas.drawPath(unifiedPath, haloPaint);
@@ -174,14 +179,13 @@ class StrokeRenderer {
           width: metrics.width,
           alpha: 1.0,
           isEraser: true,
+          clipToAlpha: false,
           eraserFallbackColor: eraserFallbackColor,
         );
         canvas.drawPath(unifiedPath, paint);
     }
   }
 
-  /// Builds a single C1-continuous midpoint quadratic Bézier [Path] covering
-  /// all [points].
   Path _buildQuadraticBezierPath(List<StrokePoint> points) {
     final Path path = Path();
     final int count = points.length;
@@ -214,6 +218,7 @@ class StrokeRenderer {
     required Color color,
     required BrushType brushType,
     required double opacity,
+    required bool clipToAlpha,
     required Color? eraserFallbackColor,
   }) {
     final bool isEraser = brushType == BrushType.eraser;
@@ -232,6 +237,7 @@ class StrokeRenderer {
       width: width,
       alpha: alpha,
       isEraser: isEraser,
+      clipToAlpha: clipToAlpha,
       eraserFallbackColor: eraserFallbackColor,
     )..style = PaintingStyle.fill;
 
@@ -243,6 +249,7 @@ class StrokeRenderer {
     required double width,
     required double alpha,
     required bool isEraser,
+    required bool clipToAlpha,
     required Color? eraserFallbackColor,
   }) {
     final Paint paint = Paint()
@@ -266,7 +273,7 @@ class StrokeRenderer {
       final Color opaqueInk = Color(color.toARGB32() | 0xFF000000);
       paint
         ..color = opaqueInk.withValues(alpha: alpha.clamp(0.0, 1.0))
-        ..blendMode = BlendMode.srcOver;
+        ..blendMode = clipToAlpha ? BlendMode.srcATop : BlendMode.srcOver;
     }
 
     return paint;
@@ -315,10 +322,10 @@ class _StrokeMetrics {
   final double averagePressure;
 }
 
-/// Paints all committed strokes and template layers in their exact z-order
-/// (`DrawingLayer.order`) using per-layer [ui.Picture] caching and minimizing
-/// offscreen `saveLayer` allocations (only used when a layer actually contains
-/// eraser strokes requiring `BlendMode.clear` isolation).
+/// Paints all committed strokes, flood fills, and template layers in exact
+/// `DrawingLayer.order`, applying `LayerBlendMode` and `alphaLock` clipping
+/// with minimal `saveLayer` usage (zero `saveLayer` on normal layers without
+/// erasers or alpha-locked strokes).
 class CommittedStrokesPainter extends CustomPainter {
   /// Creates a [CommittedStrokesPainter].
   CommittedStrokesPainter({
@@ -326,6 +333,7 @@ class CommittedStrokesPainter extends CustomPainter {
     this.transformationController,
     this.layerManager,
     this.referenceImageCache,
+    this.fillImageCache,
     this.pictureCache,
     this.renderer = const StrokeRenderer(),
     this.templateRenderer = const TemplateRenderer(),
@@ -335,35 +343,24 @@ class CommittedStrokesPainter extends CustomPainter {
            transformationController,
            layerManager,
            referenceImageCache,
+           fillImageCache,
          ]),
        );
 
-  /// Controller providing the list of committed strokes.
   final DrawingController controller;
-
-  /// Optional viewport transform applied before painting scene-space content.
   final TransformationController? transformationController;
-
-  /// Optional layer manager governing layer order, visibility, opacity, and
-  /// template layers. When `null`, all strokes render in a single flat layer.
   final LayerManager? layerManager;
-
-  /// Optional decoded image cache for reference image template layers.
   final ReferenceImageCache? referenceImageCache;
-
-  /// Optional per-layer `ui.Picture` cache avoiding Path rebuilds on zoom/pan.
+  final FillImageCache? fillImageCache;
   final CommittedPictureCache? pictureCache;
-
-  /// Renderer used to draw each stroke.
   final StrokeRenderer renderer;
-
-  /// Renderer used to draw vector templates and reference images.
   final TemplateRenderer templateRenderer;
 
   @override
   void paint(Canvas canvas, Size size) {
     final LayerManager? manager = layerManager;
     final List<Stroke> allStrokes = controller.strokes;
+    final List<FillOperation> allFills = controller.fills;
 
     if (manager == null) {
       _paintFlatStrokes(canvas, size, allStrokes);
@@ -382,8 +379,19 @@ class CommittedStrokesPainter extends CustomPainter {
           .add(stroke);
     }
 
+    final Map<String, List<FillOperation>> fillsByLayer =
+        <String, List<FillOperation>>{};
+    for (final FillOperation fill in allFills) {
+      fillsByLayer
+          .putIfAbsent(fill.layerId, () => <FillOperation>[])
+          .add(fill);
+    }
+
     pictureCache?.pruneUnused(
       layers.map<String>((DrawingLayer l) => l.id).toSet(),
+    );
+    fillImageCache?.pruneUnused(
+      controller.history.fillTimeline.map<String>((FillOperation f) => f.id).toSet(),
     );
 
     final Matrix4 matrix =
@@ -413,7 +421,16 @@ class CommittedStrokesPainter extends CustomPainter {
           continue;
         }
 
-        // Layer opacity is baked directly into TemplateRenderer paints (zero saveLayer).
+        final bool needsBlendLayer = layer.blendMode != LayerBlendMode.normal;
+        if (needsBlendLayer) {
+          canvas.saveLayer(
+            viewportRect,
+            Paint()
+              ..blendMode = layer.blendMode.flutterBlendMode
+              ..color = Color.fromRGBO(0, 0, 0, layer.opacity),
+          );
+        }
+
         canvas.save();
         canvas.transform(matrix.storage);
         templateRenderer.paintTemplate(
@@ -422,28 +439,43 @@ class CommittedStrokesPainter extends CustomPainter {
           viewportSize: size,
           template: template,
           viewportScale: viewportScale,
-          opacity: layer.opacity,
+          opacity: needsBlendLayer ? 1.0 : layer.opacity,
           referenceImage: refImage,
         );
         canvas.restore();
+
+        if (needsBlendLayer) {
+          canvas.restore();
+        }
         continue;
       }
 
-      final List<Stroke>? layerStrokes = strokesByLayer[layer.id];
-      if (layerStrokes == null || layerStrokes.isEmpty) {
+      final List<Stroke> layerStrokes =
+          strokesByLayer[layer.id] ?? const <Stroke>[];
+      final List<FillOperation> layerFills =
+          fillsByLayer[layer.id] ?? const <FillOperation>[];
+      if (layerStrokes.isEmpty && layerFills.isEmpty) {
         continue;
       }
 
       final bool hasEraser = layerStrokes.any((Stroke s) => s.isEraser);
-      // Only allocate an offscreen layer when BlendMode.clear isolation is required.
-      if (hasEraser) {
+      final bool hasAlphaLockedStroke = layerStrokes.any(
+        (Stroke s) => s.clipToAlpha,
+      );
+      final bool hasCustomBlend = layer.blendMode != LayerBlendMode.normal;
+      final bool needsSaveLayer =
+          hasEraser || hasAlphaLockedStroke || hasCustomBlend;
+
+      if (needsSaveLayer) {
         canvas.saveLayer(
           viewportRect,
-          Paint()..color = Color.fromRGBO(0, 0, 0, layer.opacity),
+          Paint()
+            ..blendMode = layer.blendMode.flutterBlendMode
+            ..color = Color.fromRGBO(0, 0, 0, layer.opacity),
         );
       }
 
-      final double strokeLayerOpacity = hasEraser ? 1.0 : layer.opacity;
+      final double bakedOpacity = needsSaveLayer ? 1.0 : layer.opacity;
       canvas.save();
       canvas.transform(matrix.storage);
       final CommittedPictureCache? cache = pictureCache;
@@ -452,22 +484,20 @@ class CommittedStrokesPainter extends CustomPainter {
           cache.getOrRecord(
             layerId: layer.id,
             strokes: layerStrokes,
-            layerOpacity: strokeLayerOpacity,
+            fills: layerFills,
+            fillImageCache: fillImageCache,
+            layerOpacity: bakedOpacity,
             renderer: renderer,
           ),
         );
       } else {
         for (final Stroke stroke in layerStrokes) {
-          renderer.paintStroke(
-            canvas,
-            stroke,
-            layerOpacity: strokeLayerOpacity,
-          );
+          renderer.paintStroke(canvas, stroke, layerOpacity: bakedOpacity);
         }
       }
       canvas.restore();
 
-      if (hasEraser) {
+      if (needsSaveLayer) {
         canvas.restore();
       }
     }
@@ -506,14 +536,15 @@ class CommittedStrokesPainter extends CustomPainter {
         oldDelegate.transformationController != transformationController ||
         oldDelegate.layerManager != layerManager ||
         oldDelegate.referenceImageCache != referenceImageCache ||
+        oldDelegate.fillImageCache != fillImageCache ||
         oldDelegate.pictureCache != pictureCache ||
         oldDelegate.renderer != renderer ||
         oldDelegate.templateRenderer != templateRenderer;
   }
 }
 
-/// Paints only the currently active stroke(s) from [controller] with zero
-/// `saveLayer` allocations for smooth 120Hz+ S Pen / Lenovo Pen feedback.
+/// Paints only the currently active stroke(s) — plus live mirrored symmetry
+/// previews — with zero `saveLayer` allocations for smooth 120Hz+ feedback.
 class ActiveStrokePainter extends CustomPainter {
   /// Creates an [ActiveStrokePainter].
   ActiveStrokePainter({
@@ -521,6 +552,8 @@ class ActiveStrokePainter extends CustomPainter {
     required this.backgroundColor,
     this.transformationController,
     this.layerManager,
+    this.symmetryMode = SymmetryMode.off,
+    this.radialAxes = 6,
     this.renderer = const StrokeRenderer(),
   }) : super(
          repaint: Listenable.merge(<Listenable?>[
@@ -530,19 +563,12 @@ class ActiveStrokePainter extends CustomPainter {
          ]),
        );
 
-  /// Controller providing local & remote active stroke states.
   final DrawingController controller;
-
-  /// Canvas background color used to preview live erasing over committed ink.
   final Color backgroundColor;
-
-  /// Optional viewport transform applied before painting scene-space strokes.
   final TransformationController? transformationController;
-
-  /// Optional layer manager used to apply active layer opacity while drawing.
   final LayerManager? layerManager;
-
-  /// Renderer used to draw the active stroke.
+  final SymmetryMode symmetryMode;
+  final int radialAxes;
   final StrokeRenderer renderer;
 
   @override
@@ -554,14 +580,24 @@ class ActiveStrokePainter extends CustomPainter {
     }
 
     for (final ActiveStrokeState remote in remotes) {
-      _paintActiveState(canvas, remote);
+      _paintActiveState(canvas, size, remote, mirrorForSymmetry: false);
     }
     if (local != null) {
-      _paintActiveState(canvas, local);
+      _paintActiveState(
+        canvas,
+        size,
+        local,
+        mirrorForSymmetry: symmetryMode != SymmetryMode.off,
+      );
     }
   }
 
-  void _paintActiveState(Canvas canvas, ActiveStrokeState active) {
+  void _paintActiveState(
+    Canvas canvas,
+    Size size,
+    ActiveStrokeState active, {
+    required bool mirrorForSymmetry,
+  }) {
     final DrawingLayer? targetLayer = layerManager?.getById(active.layerId);
     if (targetLayer != null &&
         (!targetLayer.isVisible || targetLayer.opacity <= 0.0)) {
@@ -582,6 +618,10 @@ class ActiveStrokePainter extends CustomPainter {
       canvas.transform(transform.value.storage);
     }
 
+    final double effectiveOpacity = active.isEraser
+        ? 1.0
+        : (active.opacity * layerOpacity);
+
     renderer.paintStrokePoints(
       canvas,
       points: active.points,
@@ -589,9 +629,33 @@ class ActiveStrokePainter extends CustomPainter {
       baseWidth: active.baseWidth,
       brushType: active.brushType,
       isEraser: active.isEraser,
-      opacity: active.isEraser ? 1.0 : (active.opacity * layerOpacity),
+      opacity: effectiveOpacity,
       eraserFallbackColor: eraserPreviewColor,
     );
+
+    if (mirrorForSymmetry && symmetryMode != SymmetryMode.off) {
+      final Offset center = Offset(size.width * 0.5, size.height * 0.5);
+      final List<List<StrokePoint>> mirroredBranches =
+          SymmetryEngine.mirrorStrokePoints(
+            active.points,
+            mode: symmetryMode,
+            center: center,
+            radialAxes: radialAxes,
+            includePrimary: false,
+          );
+      for (final List<StrokePoint> branch in mirroredBranches) {
+        renderer.paintStrokePoints(
+          canvas,
+          points: branch,
+          color: active.color,
+          baseWidth: active.baseWidth,
+          brushType: active.brushType,
+          isEraser: active.isEraser,
+          opacity: effectiveOpacity,
+          eraserFallbackColor: eraserPreviewColor,
+        );
+      }
+    }
 
     canvas.restore();
   }
@@ -618,6 +682,116 @@ class ActiveStrokePainter extends CustomPainter {
         oldDelegate.backgroundColor != backgroundColor ||
         oldDelegate.transformationController != transformationController ||
         oldDelegate.layerManager != layerManager ||
+        oldDelegate.symmetryMode != symmetryMode ||
+        oldDelegate.radialAxes != radialAxes ||
         oldDelegate.renderer != renderer;
+  }
+}
+
+/// Renders a subtle translucent symmetry axis guide overlay using a single
+/// batched [Path] (zero `saveLayer`, zero blur).
+class SymmetryGuidePainter extends CustomPainter {
+  /// Creates a [SymmetryGuidePainter].
+  SymmetryGuidePainter({
+    required this.symmetryMode,
+    required this.radialAxes,
+    this.transformationController,
+  }) : super(repaint: transformationController);
+
+  final SymmetryMode symmetryMode;
+  final int radialAxes;
+  final TransformationController? transformationController;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (symmetryMode == SymmetryMode.off || size.isEmpty) {
+      return;
+    }
+
+    final Matrix4 matrix =
+        transformationController?.value ?? Matrix4.identity();
+    final double scale = matrix.getMaxScaleOnAxis().clamp(0.25, 10.0);
+    final Rect viewportRect = Offset.zero & size;
+    final Matrix4? inverse = Matrix4.tryInvert(matrix);
+    final Rect sceneRect = inverse != null
+        ? MatrixUtils.transformRect(inverse, viewportRect)
+        : viewportRect;
+
+    final Offset center = Offset(size.width * 0.5, size.height * 0.5);
+    final double maxR =
+        math.sqrt(
+          math.pow(
+                math.max(
+                  (sceneRect.left - center.dx).abs(),
+                  (sceneRect.right - center.dx).abs(),
+                ),
+                2,
+              ) +
+              math.pow(
+                math.max(
+                  (sceneRect.top - center.dy).abs(),
+                  (sceneRect.bottom - center.dy).abs(),
+                ),
+                2,
+              ),
+        ) +
+        48.0;
+
+    final Path guidePath = Path();
+
+    switch (symmetryMode) {
+      case SymmetryMode.off:
+        return;
+      case SymmetryMode.vertical:
+        guidePath
+          ..moveTo(center.dx, sceneRect.top - 48)
+          ..lineTo(center.dx, sceneRect.bottom + 48);
+      case SymmetryMode.horizontal:
+        guidePath
+          ..moveTo(sceneRect.left - 48, center.dy)
+          ..lineTo(sceneRect.right + 48, center.dy);
+      case SymmetryMode.quadrant:
+        guidePath
+          ..moveTo(center.dx, sceneRect.top - 48)
+          ..lineTo(center.dx, sceneRect.bottom + 48)
+          ..moveTo(sceneRect.left - 48, center.dy)
+          ..lineTo(sceneRect.right + 48, center.dy);
+      case SymmetryMode.radial:
+        final int count = radialAxes.clamp(2, 12);
+        for (int i = 0; i < count; i++) {
+          final double angle = (i * 2.0 * math.pi) / count;
+          guidePath
+            ..moveTo(center.dx, center.dy)
+            ..lineTo(
+              center.dx + (math.cos(angle) * maxR),
+              center.dy + (math.sin(angle) * maxR),
+            );
+        }
+    }
+
+    canvas.save();
+    canvas.transform(matrix.storage);
+    canvas.drawPath(
+      guidePath,
+      Paint()
+        ..color = const Color(0x6660A5FA)
+        ..strokeWidth = 1.4 / scale
+        ..style = PaintingStyle.stroke,
+    );
+    canvas.drawCircle(
+      center,
+      4.0 / scale,
+      Paint()
+        ..color = const Color(0xAA60A5FA)
+        ..style = PaintingStyle.fill,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant SymmetryGuidePainter oldDelegate) {
+    return oldDelegate.symmetryMode != symmetryMode ||
+        oldDelegate.radialAxes != radialAxes ||
+        oldDelegate.transformationController != transformationController;
   }
 }

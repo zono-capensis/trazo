@@ -1,19 +1,49 @@
 import 'dart:collection' show UnmodifiableListView, UnmodifiableSetView;
 
-import 'package:flutter/foundation.dart' show ChangeNotifier;
+import 'package:flutter/foundation.dart' show ChangeNotifier, immutable;
 
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 
+/// Descriptor returned by [DrawingHistory.undoOperation] and
+/// [DrawingHistory.redoOperation] so callers can broadcast either stroke or
+/// fill undo/redo events seamlessly.
+@immutable
+class HistoryOperationOutcome {
+  /// Creates a [HistoryOperationOutcome].
+  const HistoryOperationOutcome({
+    required this.id,
+    required this.authorId,
+    required this.isFill,
+    this.stroke,
+    this.fill,
+  });
+
+  /// Operation identifier (`stroke.id` or `fill.id`).
+  final String id;
+
+  /// Author owning this operation.
+  final String authorId;
+
+  /// Whether this entry is a [FillOperation] (`false` for [Stroke]).
+  final bool isFill;
+
+  /// Associated [Stroke], when [isFill] is `false`.
+  final Stroke? stroke;
+
+  /// Associated [FillOperation], when [isFill] is `true`.
+  final FillOperation? fill;
+}
+
+class _HistoryRef {
+  const _HistoryRef({required this.id, required this.isFill});
+
+  final String id;
+  final bool isFill;
+}
+
 /// Manages drawing history with per-`authorId` undo/redo stacks and
-/// deterministic stroke ordering for conflict-free real-time synchronization.
-///
-/// Strokes are maintained in strict deterministic order
-/// ([Stroke.compareDeterministic]: `timestamp`, then `authorId`, then `id`)
-/// and hidden via tombstones when undone so that:
-/// - One user's `undo()` never removes strokes created by another author.
-/// - Calling `redo()` restores the stroke in its exact original Z-order.
-/// - Concurrent strokes arriving in different orders on two tablets always
-///   converge to the identical stroke list without losing any stroke.
+/// deterministic ordering for both [Stroke]s and [FillOperation]s.
 class DrawingHistory extends ChangeNotifier {
   /// Creates a [DrawingHistory] scoped by default to [defaultAuthorId].
   DrawingHistory({this.defaultAuthorId = 'local-user'});
@@ -24,10 +54,17 @@ class DrawingHistory extends ChangeNotifier {
 
   final List<Stroke> _timeline = <Stroke>[];
   final Set<String> _hiddenStrokeIds = <String>{};
-  final Map<String, List<String>> _undoStacks = <String, List<String>>{};
-  final Map<String, List<String>> _redoStacks = <String, List<String>>{};
+
+  final List<FillOperation> _fillTimeline = <FillOperation>[];
+  final Set<String> _hiddenFillIds = <String>{};
+
+  final Map<String, List<_HistoryRef>> _undoStacks =
+      <String, List<_HistoryRef>>{};
+  final Map<String, List<_HistoryRef>> _redoStacks =
+      <String, List<_HistoryRef>>{};
 
   List<Stroke>? _cachedVisibleStrokes;
+  List<FillOperation>? _cachedVisibleFills;
 
   /// Read-only list of all currently visible strokes in deterministic order.
   List<Stroke> get strokes {
@@ -46,27 +83,48 @@ class DrawingHistory extends ChangeNotifier {
     return visible;
   }
 
+  /// Read-only list of all currently visible flood fills in deterministic order.
+  List<FillOperation> get fills {
+    final List<FillOperation>? cached = _cachedVisibleFills;
+    if (cached != null) {
+      return cached;
+    }
+    final List<FillOperation> visible = _hiddenFillIds.isEmpty
+        ? List<FillOperation>.unmodifiable(_fillTimeline)
+        : List<FillOperation>.unmodifiable(
+            _fillTimeline.where(
+              (FillOperation fill) => !_hiddenFillIds.contains(fill.id),
+            ),
+          );
+    _cachedVisibleFills = visible;
+    return visible;
+  }
+
   /// Read-only view of hidden (undone) stroke IDs for `full_state_sync`.
-  Set<String> get hiddenStrokeIds => UnmodifiableSetView<String>(_hiddenStrokeIds);
+  Set<String> get hiddenStrokeIds =>
+      UnmodifiableSetView<String>(_hiddenStrokeIds);
 
-  /// Whether there is at least one visible stroke on the canvas.
-  bool get hasStrokes => strokes.isNotEmpty;
+  /// Read-only view of hidden (undone) fill IDs for `full_state_sync`.
+  Set<String> get hiddenFillIds => UnmodifiableSetView<String>(_hiddenFillIds);
 
-  /// Whether [defaultAuthorId] can undo a stroke.
+  /// Whether there is at least one visible stroke or fill on the canvas.
+  bool get hasStrokes => strokes.isNotEmpty || fills.isNotEmpty;
+
+  /// Whether [defaultAuthorId] can undo an operation.
   bool get canUndo => canUndoFor(defaultAuthorId);
 
-  /// Whether [defaultAuthorId] can redo a previously undone stroke.
+  /// Whether [defaultAuthorId] can redo a previously undone operation.
   bool get canRedo => canRedoFor(defaultAuthorId);
 
-  /// Whether [authorId] has at least one stroke available to undo.
+  /// Whether [authorId] has at least one operation available to undo.
   bool canUndoFor(String authorId) {
-    final List<String>? stack = _undoStacks[authorId];
+    final List<_HistoryRef>? stack = _undoStacks[authorId];
     return stack != null && stack.isNotEmpty;
   }
 
-  /// Whether [authorId] has at least one undone stroke available to redo.
+  /// Whether [authorId] has at least one undone operation available to redo.
   bool canRedoFor(String authorId) {
-    final List<String>? stack = _redoStacks[authorId];
+    final List<_HistoryRef>? stack = _redoStacks[authorId];
     return stack != null && stack.isNotEmpty;
   }
 
@@ -77,185 +135,308 @@ class DrawingHistory extends ChangeNotifier {
       (Stroke item) => item.id == stroke.id,
     );
     if (existingIndex >= 0) {
-      // Idempotent update if the stroke was already received.
       _timeline[existingIndex] = stroke;
       _timeline.sort(Stroke.compareDeterministic);
       _invalidateAndNotify();
       return;
     }
 
-    // Discard any previously undone strokes for this author since the new
-    // stroke starts a new branch in their personal history.
-    final List<String>? redoStack = _redoStacks[stroke.authorId];
-    if (redoStack != null && redoStack.isNotEmpty) {
-      final Set<String> prunedIds = redoStack.toSet();
-      _timeline.removeWhere((Stroke item) => prunedIds.contains(item.id));
-      _hiddenStrokeIds.removeAll(prunedIds);
-      redoStack.clear();
-    }
-
-    _insertSorted(stroke);
-    _undoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
+    _pruneRedoBranch(stroke.authorId);
+    _insertStrokeSorted(stroke);
+    _undoStacks
+        .putIfAbsent(stroke.authorId, () => <_HistoryRef>[])
+        .add(_HistoryRef(id: stroke.id, isFill: false));
     _invalidateAndNotify();
   }
 
-  /// Undoes the most recent stroke belonging to [authorId] (defaults to
-  /// [defaultAuthorId]).
-  ///
-  /// Returns the undone [Stroke], or `null` if that author has nothing to undo.
+  /// Records a newly committed [fill] operation into the timeline and updates
+  /// only that fill's author's undo/redo stacks.
+  void recordFill(FillOperation fill) {
+    final int existingIndex = _fillTimeline.indexWhere(
+      (FillOperation item) => item.id == fill.id,
+    );
+    if (existingIndex >= 0) {
+      _fillTimeline[existingIndex] = fill;
+      _fillTimeline.sort(FillOperation.compareDeterministic);
+      _invalidateAndNotify();
+      return;
+    }
+
+    _pruneRedoBranch(fill.authorId);
+    _insertFillSorted(fill);
+    _undoStacks
+        .putIfAbsent(fill.authorId, () => <_HistoryRef>[])
+        .add(_HistoryRef(id: fill.id, isFill: true));
+    _invalidateAndNotify();
+  }
+
+  /// Undoes the most recent operation belonging to [authorId], returning the
+  /// undone [Stroke] if it was a stroke (or `null` if it was a fill or empty).
   Stroke? undo({String? authorId}) {
+    return undoOperation(authorId: authorId)?.stroke;
+  }
+
+  /// Redoes the most recently undone operation belonging to [authorId],
+  /// returning the restored [Stroke] if it was a stroke.
+  Stroke? redo({String? authorId}) {
+    return redoOperation(authorId: authorId)?.stroke;
+  }
+
+  /// Undoes the most recent stroke or fill belonging to [authorId].
+  HistoryOperationOutcome? undoOperation({String? authorId}) {
     final String targetAuthor = authorId ?? defaultAuthorId;
-    final List<String>? undoStack = _undoStacks[targetAuthor];
+    final List<_HistoryRef>? undoStack = _undoStacks[targetAuthor];
     if (undoStack == null || undoStack.isEmpty) {
       return null;
     }
 
-    final String strokeId = undoStack.removeLast();
-    _hiddenStrokeIds.add(strokeId);
-    _redoStacks.putIfAbsent(targetAuthor, () => <String>[]).add(strokeId);
+    final _HistoryRef ref = undoStack.removeLast();
+    if (ref.isFill) {
+      _hiddenFillIds.add(ref.id);
+    } else {
+      _hiddenStrokeIds.add(ref.id);
+    }
+    _redoStacks.putIfAbsent(targetAuthor, () => <_HistoryRef>[]).add(ref);
     _invalidateAndNotify();
 
-    return _findStrokeById(strokeId);
+    return HistoryOperationOutcome(
+      id: ref.id,
+      authorId: targetAuthor,
+      isFill: ref.isFill,
+      stroke: ref.isFill ? null : _findStrokeById(ref.id),
+      fill: ref.isFill ? _findFillById(ref.id) : null,
+    );
   }
 
-  /// Redoes the most recently undone stroke belonging to [authorId] (defaults
-  /// to [defaultAuthorId]), restoring it in its exact deterministic Z-order.
-  ///
-  /// Returns the restored [Stroke], or `null` if that author has nothing to
-  /// redo.
-  Stroke? redo({String? authorId}) {
+  /// Redoes the most recently undone stroke or fill belonging to [authorId].
+  HistoryOperationOutcome? redoOperation({String? authorId}) {
     final String targetAuthor = authorId ?? defaultAuthorId;
-    final List<String>? redoStack = _redoStacks[targetAuthor];
+    final List<_HistoryRef>? redoStack = _redoStacks[targetAuthor];
     if (redoStack == null || redoStack.isEmpty) {
       return null;
     }
 
-    final String strokeId = redoStack.removeLast();
-    _hiddenStrokeIds.remove(strokeId);
-    _undoStacks.putIfAbsent(targetAuthor, () => <String>[]).add(strokeId);
+    final _HistoryRef ref = redoStack.removeLast();
+    if (ref.isFill) {
+      _hiddenFillIds.remove(ref.id);
+    } else {
+      _hiddenStrokeIds.remove(ref.id);
+    }
+    _undoStacks.putIfAbsent(targetAuthor, () => <_HistoryRef>[]).add(ref);
     _invalidateAndNotify();
 
-    return _findStrokeById(strokeId);
+    return HistoryOperationOutcome(
+      id: ref.id,
+      authorId: targetAuthor,
+      isFill: ref.isFill,
+      stroke: ref.isFill ? null : _findStrokeById(ref.id),
+      fill: ref.isFill ? _findFillById(ref.id) : null,
+    );
   }
 
-  /// Applies a remote `undo` event for [authorId], targeting [strokeId] when
-  /// provided so out-of-order deliveries remain idempotent.
+  /// Applies a remote `undo` event for [authorId], targeting [strokeId] (which
+  /// may identify either a stroke or a fill operation).
   Stroke? applyRemoteUndo({required String authorId, String? strokeId}) {
     if (strokeId == null) {
       return undo(authorId: authorId);
     }
-    final Stroke? target = _findStrokeById(strokeId);
-    if (target == null || target.authorId != authorId) {
-      return null;
+
+    final Stroke? targetStroke = _findStrokeById(strokeId);
+    if (targetStroke != null && targetStroke.authorId == authorId) {
+      if (_hiddenStrokeIds.contains(strokeId)) {
+        return targetStroke;
+      }
+      _undoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => !r.isFill && r.id == strokeId,
+      );
+      _hiddenStrokeIds.add(strokeId);
+      final List<_HistoryRef> redoStack = _redoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!redoStack.any((_HistoryRef r) => !r.isFill && r.id == strokeId)) {
+        redoStack.add(_HistoryRef(id: strokeId, isFill: false));
+      }
+      _invalidateAndNotify();
+      return targetStroke;
     }
-    if (_hiddenStrokeIds.contains(strokeId)) {
-      return target;
+
+    final FillOperation? targetFill = _findFillById(strokeId);
+    if (targetFill != null && targetFill.authorId == authorId) {
+      if (_hiddenFillIds.contains(strokeId)) {
+        return null;
+      }
+      _undoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => r.isFill && r.id == strokeId,
+      );
+      _hiddenFillIds.add(strokeId);
+      final List<_HistoryRef> redoStack = _redoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!redoStack.any((_HistoryRef r) => r.isFill && r.id == strokeId)) {
+        redoStack.add(_HistoryRef(id: strokeId, isFill: true));
+      }
+      _invalidateAndNotify();
     }
-    _undoStacks[authorId]?.remove(strokeId);
-    _hiddenStrokeIds.add(strokeId);
-    final List<String> redoStack = _redoStacks.putIfAbsent(
-      authorId,
-      () => <String>[],
-    );
-    if (!redoStack.contains(strokeId)) {
-      redoStack.add(strokeId);
-    }
-    _invalidateAndNotify();
-    return target;
+    return null;
   }
 
-  /// Applies a remote `redo` event for [authorId], targeting [strokeId] when
-  /// provided so out-of-order deliveries remain idempotent.
+  /// Applies a remote `redo` event for [authorId], targeting [strokeId].
   Stroke? applyRemoteRedo({required String authorId, String? strokeId}) {
     if (strokeId == null) {
       return redo(authorId: authorId);
     }
-    final Stroke? target = _findStrokeById(strokeId);
-    if (target == null || target.authorId != authorId) {
-      return null;
+
+    final Stroke? targetStroke = _findStrokeById(strokeId);
+    if (targetStroke != null && targetStroke.authorId == authorId) {
+      if (!_hiddenStrokeIds.contains(strokeId)) {
+        return targetStroke;
+      }
+      _redoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => !r.isFill && r.id == strokeId,
+      );
+      _hiddenStrokeIds.remove(strokeId);
+      final List<_HistoryRef> undoStack = _undoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!undoStack.any((_HistoryRef r) => !r.isFill && r.id == strokeId)) {
+        undoStack.add(_HistoryRef(id: strokeId, isFill: false));
+      }
+      _invalidateAndNotify();
+      return targetStroke;
     }
-    if (!_hiddenStrokeIds.contains(strokeId)) {
-      return target;
+
+    final FillOperation? targetFill = _findFillById(strokeId);
+    if (targetFill != null && targetFill.authorId == authorId) {
+      if (!_hiddenFillIds.contains(strokeId)) {
+        return null;
+      }
+      _redoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => r.isFill && r.id == strokeId,
+      );
+      _hiddenFillIds.remove(strokeId);
+      final List<_HistoryRef> undoStack = _undoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!undoStack.any((_HistoryRef r) => r.isFill && r.id == strokeId)) {
+        undoStack.add(_HistoryRef(id: strokeId, isFill: true));
+      }
+      _invalidateAndNotify();
     }
-    _redoStacks[authorId]?.remove(strokeId);
-    _hiddenStrokeIds.remove(strokeId);
-    final List<String> undoStack = _undoStacks.putIfAbsent(
-      authorId,
-      () => <String>[],
-    );
-    if (!undoStack.contains(strokeId)) {
-      undoStack.add(strokeId);
-    }
-    _invalidateAndNotify();
-    return target;
+    return null;
   }
 
   /// Deterministically merges a `full_state_sync` snapshot from a remote peer
-  /// without discarding concurrent local strokes.
+  /// without discarding concurrent local strokes or fills.
   void applyFullState({
     required List<Stroke> strokes,
     required Set<String> hiddenStrokeIds,
+    List<FillOperation> fills = const <FillOperation>[],
+    Set<String> hiddenFillIds = const <String>{},
   }) {
-    final Map<String, Stroke> mergedById = <String, Stroke>{
+    final Map<String, Stroke> mergedStrokes = <String, Stroke>{
       for (final Stroke local in _timeline) local.id: local,
     };
     for (final Stroke remote in strokes) {
-      mergedById[remote.id] = remote;
+      mergedStrokes[remote.id] = remote;
     }
-
     _timeline
       ..clear()
-      ..addAll(mergedById.values)
+      ..addAll(mergedStrokes.values)
       ..sort(Stroke.compareDeterministic);
 
     _hiddenStrokeIds
       ..addAll(hiddenStrokeIds)
-      ..removeWhere((String id) => !mergedById.containsKey(id));
+      ..removeWhere((String id) => !mergedStrokes.containsKey(id));
+
+    final Map<String, FillOperation> mergedFills = <String, FillOperation>{
+      for (final FillOperation local in _fillTimeline) local.id: local,
+    };
+    for (final FillOperation remote in fills) {
+      mergedFills[remote.id] = remote;
+    }
+    _fillTimeline
+      ..clear()
+      ..addAll(mergedFills.values)
+      ..sort(FillOperation.compareDeterministic);
+
+    _hiddenFillIds
+      ..addAll(hiddenFillIds)
+      ..removeWhere((String id) => !mergedFills.containsKey(id));
 
     _rebuildAuthorStacks();
     _invalidateAndNotify();
   }
 
-  /// Removes all strokes belonging to [layerId] from the timeline and from
-  /// every author's undo/redo stacks (used when a layer is deleted).
+  /// Removes all strokes and fills belonging to [layerId].
   void removeStrokesForLayer(String layerId) {
-    final Set<String> removedIds = <String>{
+    final Set<String> removedStrokeIds = <String>{
       for (final Stroke stroke in _timeline)
         if (stroke.layerId == layerId) stroke.id,
     };
-    if (removedIds.isEmpty) {
+    final Set<String> removedFillIds = <String>{
+      for (final FillOperation fill in _fillTimeline)
+        if (fill.layerId == layerId) fill.id,
+    };
+    if (removedStrokeIds.isEmpty && removedFillIds.isEmpty) {
       return;
     }
 
-    _timeline.removeWhere((Stroke stroke) => removedIds.contains(stroke.id));
-    _hiddenStrokeIds.removeAll(removedIds);
-    for (final List<String> stack in _undoStacks.values) {
-      stack.removeWhere(removedIds.contains);
+    _timeline.removeWhere((Stroke s) => removedStrokeIds.contains(s.id));
+    _hiddenStrokeIds.removeAll(removedStrokeIds);
+
+    _fillTimeline.removeWhere((FillOperation f) => removedFillIds.contains(f.id));
+    _hiddenFillIds.removeAll(removedFillIds);
+
+    for (final List<_HistoryRef> stack in _undoStacks.values) {
+      stack.removeWhere(
+        (_HistoryRef r) =>
+            (r.isFill && removedFillIds.contains(r.id)) ||
+            (!r.isFill && removedStrokeIds.contains(r.id)),
+      );
     }
-    for (final List<String> stack in _redoStacks.values) {
-      stack.removeWhere(removedIds.contains);
+    for (final List<_HistoryRef> stack in _redoStacks.values) {
+      stack.removeWhere(
+        (_HistoryRef r) =>
+            (r.isFill && removedFillIds.contains(r.id)) ||
+            (!r.isFill && removedStrokeIds.contains(r.id)),
+      );
     }
     _invalidateAndNotify();
   }
 
-  /// Replaces the entire timeline with [strokes] (used when opening a saved
-  /// [CanvasDocument] from local storage), sorting deterministically and
-  /// rebuilding per-author undo stacks.
-  void replaceAllStrokes(List<Stroke> strokes) {
+  /// Replaces the entire timeline with [strokes] and optional [fills] (used
+  /// when opening a saved `CanvasDocument`).
+  void replaceAllStrokes(
+    List<Stroke> strokes, {
+    List<FillOperation> fills = const <FillOperation>[],
+  }) {
     _timeline
       ..clear()
       ..addAll(strokes)
       ..sort(Stroke.compareDeterministic);
     _hiddenStrokeIds.clear();
+
+    _fillTimeline
+      ..clear()
+      ..addAll(fills)
+      ..sort(FillOperation.compareDeterministic);
+    _hiddenFillIds.clear();
+
     _rebuildAuthorStacks();
     _invalidateAndNotify();
   }
 
-  /// Clears all strokes and resets undo/redo stacks for all authors.
+  /// Clears all strokes, fills, and undo/redo stacks for all authors.
   void clear() {
     final bool hadData =
         _timeline.isNotEmpty ||
         _hiddenStrokeIds.isNotEmpty ||
+        _fillTimeline.isNotEmpty ||
+        _hiddenFillIds.isNotEmpty ||
         _undoStacks.isNotEmpty ||
         _redoStacks.isNotEmpty;
     if (!hadData) {
@@ -264,16 +445,47 @@ class DrawingHistory extends ChangeNotifier {
 
     _timeline.clear();
     _hiddenStrokeIds.clear();
+    _fillTimeline.clear();
+    _hiddenFillIds.clear();
     _undoStacks.clear();
     _redoStacks.clear();
     _invalidateAndNotify();
   }
 
-  /// Read-only list of all strokes currently recorded in the timeline
-  /// (including undone tombstones), sorted deterministically.
+  /// Read-only list of all strokes in timeline (including undone tombstones).
   List<Stroke> get timeline => UnmodifiableListView<Stroke>(_timeline);
 
-  void _insertSorted(Stroke stroke) {
+  /// Read-only list of all fills in timeline (including undone tombstones).
+  List<FillOperation> get fillTimeline =>
+      UnmodifiableListView<FillOperation>(_fillTimeline);
+
+  void _pruneRedoBranch(String authorId) {
+    final List<_HistoryRef>? redoStack = _redoStacks[authorId];
+    if (redoStack == null || redoStack.isEmpty) {
+      return;
+    }
+    final Set<String> prunedStrokes = <String>{
+      for (final _HistoryRef ref in redoStack)
+        if (!ref.isFill) ref.id,
+    };
+    final Set<String> prunedFills = <String>{
+      for (final _HistoryRef ref in redoStack)
+        if (ref.isFill) ref.id,
+    };
+    if (prunedStrokes.isNotEmpty) {
+      _timeline.removeWhere((Stroke item) => prunedStrokes.contains(item.id));
+      _hiddenStrokeIds.removeAll(prunedStrokes);
+    }
+    if (prunedFills.isNotEmpty) {
+      _fillTimeline.removeWhere(
+        (FillOperation item) => prunedFills.contains(item.id),
+      );
+      _hiddenFillIds.removeAll(prunedFills);
+    }
+    redoStack.clear();
+  }
+
+  void _insertStrokeSorted(Stroke stroke) {
     if (_timeline.isEmpty ||
         Stroke.compareDeterministic(_timeline.last, stroke) <= 0) {
       _timeline.add(stroke);
@@ -292,14 +504,62 @@ class DrawingHistory extends ChangeNotifier {
     _timeline.insert(low, stroke);
   }
 
+  void _insertFillSorted(FillOperation fill) {
+    if (_fillTimeline.isEmpty ||
+        FillOperation.compareDeterministic(_fillTimeline.last, fill) <= 0) {
+      _fillTimeline.add(fill);
+      return;
+    }
+    int low = 0;
+    int high = _fillTimeline.length;
+    while (low < high) {
+      final int mid = (low + high) >> 1;
+      if (FillOperation.compareDeterministic(_fillTimeline[mid], fill) <= 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    _fillTimeline.insert(low, fill);
+  }
+
   void _rebuildAuthorStacks() {
     _undoStacks.clear();
     _redoStacks.clear();
-    for (final Stroke stroke in _timeline) {
-      if (_hiddenStrokeIds.contains(stroke.id)) {
-        _redoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
+
+    final List<({int timestamp, String authorId, String id, bool isFill, bool hidden})>
+    combined =
+        <({int timestamp, String authorId, String id, bool isFill, bool hidden})>[
+          for (final Stroke s in _timeline)
+            (
+              timestamp: s.timestamp,
+              authorId: s.authorId,
+              id: s.id,
+              isFill: false,
+              hidden: _hiddenStrokeIds.contains(s.id),
+            ),
+          for (final FillOperation f in _fillTimeline)
+            (
+              timestamp: f.timestamp,
+              authorId: f.authorId,
+              id: f.id,
+              isFill: true,
+              hidden: _hiddenFillIds.contains(f.id),
+            ),
+        ]..sort((a, b) {
+          final int t = a.timestamp.compareTo(b.timestamp);
+          if (t != 0) return t;
+          final int au = a.authorId.compareTo(b.authorId);
+          if (au != 0) return au;
+          return a.id.compareTo(b.id);
+        });
+
+    for (final entry in combined) {
+      final _HistoryRef ref = _HistoryRef(id: entry.id, isFill: entry.isFill);
+      if (entry.hidden) {
+        _redoStacks.putIfAbsent(entry.authorId, () => <_HistoryRef>[]).add(ref);
       } else {
-        _undoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
+        _undoStacks.putIfAbsent(entry.authorId, () => <_HistoryRef>[]).add(ref);
       }
     }
   }
@@ -314,8 +574,19 @@ class DrawingHistory extends ChangeNotifier {
     return null;
   }
 
+  FillOperation? _findFillById(String fillId) {
+    for (int i = _fillTimeline.length - 1; i >= 0; i--) {
+      final FillOperation fill = _fillTimeline[i];
+      if (fill.id == fillId) {
+        return fill;
+      }
+    }
+    return null;
+  }
+
   void _invalidateAndNotify() {
     _cachedVisibleStrokes = null;
+    _cachedVisibleFills = null;
     notifyListeners();
   }
 }

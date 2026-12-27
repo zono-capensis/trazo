@@ -9,11 +9,14 @@ import 'package:path_provider/path_provider.dart'
 import 'package:share_plus/share_plus.dart'
     show ShareParams, SharePlus, XFile;
 
+import '../canvas/fill_image_cache.dart';
 import '../canvas/reference_image_cache.dart';
 import '../canvas/stroke_painter.dart';
 import '../canvas/template_renderer.dart';
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
+import '../models/layer_blend_mode.dart';
 import '../models/stroke.dart';
 import 'export_options.dart';
 
@@ -135,10 +138,12 @@ class CanvasExporter {
   Future<ExportResult> renderToBytes({
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
+    List<FillOperation> fills = const <FillOperation>[],
     required ui.Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
     ReferenceImageCache? referenceImageCache,
+    FillImageCache? fillImageCache,
   }) async {
     final double safeWidth = logicalSize.width > 0 ? logicalSize.width : 1280.0;
     final double safeHeight = logicalSize.height > 0 ? logicalSize.height : 800.0;
@@ -170,6 +175,14 @@ class CanvasExporter {
       strokesByLayer
           .putIfAbsent(stroke.layerId, () => <Stroke>[])
           .add(stroke);
+    }
+
+    final Map<String, List<FillOperation>> fillsByLayer =
+        <String, List<FillOperation>>{};
+    for (final FillOperation fill in fills) {
+      fillsByLayer
+          .putIfAbsent(fill.layerId, () => <FillOperation>[])
+          .add(fill);
     }
 
     // Sort layers strictly bottom-to-top by `order`.
@@ -209,20 +222,52 @@ class CanvasExporter {
         continue;
       }
 
-      final List<Stroke>? layerStrokes = strokesByLayer[layer.id];
-      if (layerStrokes == null || layerStrokes.isEmpty) {
+      final List<Stroke> layerStrokes =
+          strokesByLayer[layer.id] ?? const <Stroke>[];
+      final List<FillOperation> layerFills =
+          fillsByLayer[layer.id] ?? const <FillOperation>[];
+      if (layerStrokes.isEmpty && layerFills.isEmpty) {
         continue;
       }
 
       final bool hasEraser = layerStrokes.any((Stroke s) => s.isEraser);
-      if (hasEraser) {
+      final bool hasAlphaLock = layerStrokes.any((Stroke s) => s.clipToAlpha);
+      final bool hasBlend = layer.blendMode != LayerBlendMode.normal;
+      final bool needsSaveLayer = hasEraser || hasAlphaLock || hasBlend;
+
+      if (needsSaveLayer) {
         canvas.saveLayer(
           logicalRect,
-          ui.Paint()..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
+          ui.Paint()
+            ..blendMode = layer.blendMode.flutterBlendMode
+            ..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
         );
       }
 
-      final double strokeLayerOpacity = hasEraser ? 1.0 : layer.opacity;
+      final double strokeLayerOpacity = needsSaveLayer ? 1.0 : layer.opacity;
+      for (final FillOperation fill in layerFills) {
+        final CachedFillLayer? cached = fillImageCache?.get(fill.id);
+        if (cached != null) {
+          canvas.drawImageRect(
+            cached.image,
+            ui.Rect.fromLTWH(
+              0,
+              0,
+              cached.image.width.toDouble(),
+              cached.image.height.toDouble(),
+            ),
+            cached.sceneRect,
+            ui.Paint()
+              ..color = ui.Color.fromRGBO(
+                0,
+                0,
+                0,
+                (fill.opacity * strokeLayerOpacity).clamp(0.0, 1.0),
+              )
+              ..filterQuality = ui.FilterQuality.medium,
+          );
+        }
+      }
       for (final Stroke stroke in layerStrokes) {
         strokeRenderer.paintStroke(
           canvas,
@@ -231,7 +276,7 @@ class CanvasExporter {
         );
       }
 
-      if (hasEraser) {
+      if (needsSaveLayer) {
         canvas.restore();
       }
     }
@@ -275,18 +320,22 @@ class CanvasExporter {
   Future<File> exportAndShare({
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
+    List<FillOperation> fills = const <FillOperation>[],
     required ui.Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
     ReferenceImageCache? referenceImageCache,
+    FillImageCache? fillImageCache,
   }) async {
     final ExportResult result = await renderToBytes(
       layers: layers,
       strokes: strokes,
+      fills: fills,
       logicalSize: logicalSize,
       options: options,
       documentTitle: documentTitle,
       referenceImageCache: referenceImageCache,
+      fillImageCache: fillImageCache,
     );
     final File file = await saveExportToFile(result);
     await _shareDelegate.shareFile(

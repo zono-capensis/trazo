@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ChangeNotifier, Listenable;
 
 import '../models/brush_type.dart';
 import '../models/drawing_layer.dart';
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/drawing_history.dart';
@@ -21,6 +22,7 @@ class ActiveStrokeState {
     required this.brushType,
     required this.isEraser,
     required this.opacity,
+    this.clipToAlpha = false,
     required this.timestamp,
     required StrokePoint initialPoint,
   }) : _points = <StrokePoint>[initialPoint];
@@ -33,6 +35,7 @@ class ActiveStrokeState {
   final BrushType brushType;
   final bool isEraser;
   final double opacity;
+  final bool clipToAlpha;
   final int timestamp;
   final List<StrokePoint> _points;
 
@@ -67,6 +70,7 @@ class ActiveStrokeState {
       brushType: brushType,
       isEraser: isEraser,
       opacity: opacity,
+      clipToAlpha: clipToAlpha,
       timestamp: timestamp,
     );
   }
@@ -116,6 +120,9 @@ class DrawingController {
   /// Read-only view of all visible committed strokes in drawing order.
   List<Stroke> get strokes => _history.strokes;
 
+  /// Read-only view of all visible committed flood-fill operations.
+  List<FillOperation> get fills => _history.fills;
+
   /// Whether the default author can undo a stroke.
   bool get canUndo => _history.canUndo;
 
@@ -150,6 +157,7 @@ class DrawingController {
     BrushType brushType = BrushType.pen,
     bool? isEraser,
     double opacity = 1.0,
+    bool clipToAlpha = false,
     String? id,
     int? timestamp,
   }) {
@@ -167,6 +175,7 @@ class DrawingController {
       brushType: resolvedBrush,
       isEraser: resolvedEraser,
       opacity: opacity.clamp(0.0, 1.0),
+      clipToAlpha: resolvedEraser ? false : clipToAlpha,
       timestamp: timestamp ?? initialPoint.timestamp,
       initialPoint: initialPoint,
     );
@@ -233,6 +242,7 @@ class DrawingController {
       brushType: stroke.brushType,
       isEraser: stroke.isEraser,
       opacity: stroke.opacity,
+      clipToAlpha: stroke.clipToAlpha,
       timestamp: stroke.timestamp,
       initialPoint: stroke.points.first,
     );
@@ -291,6 +301,19 @@ class DrawingController {
   void addStroke(Stroke stroke) {
     _history.recordStroke(stroke);
   }
+
+  /// Records a committed [FillOperation] into [history].
+  void addFill(FillOperation fill) {
+    _history.recordFill(fill);
+  }
+
+  /// Undoes the most recent stroke or fill for [authorId].
+  HistoryOperationOutcome? undoOperation({String? authorId}) =>
+      _history.undoOperation(authorId: authorId);
+
+  /// Redoes the most recently undone stroke or fill for [authorId].
+  HistoryOperationOutcome? redoOperation({String? authorId}) =>
+      _history.redoOperation(authorId: authorId);
 
   /// Removes all strokes belonging to [layerId], cancelling any active stroke
   /// on that layer.

@@ -1,0 +1,271 @@
+import 'dart:typed_data' show Uint8List;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:trazo/canvas/flood_fill.dart';
+
+/// Builds a solid RGBA8888 pixel buffer initialized to [bgR, bgG, bgB, bgA].
+Uint8List _createBuffer(
+  int width,
+  int height, {
+  int r = 255,
+  int g = 255,
+  int b = 255,
+  int a = 255,
+}) {
+  final Uint8List data = Uint8List(width * height * 4);
+  for (int i = 0; i < width * height; i++) {
+    final int o = i * 4;
+    data[o] = r;
+    data[o + 1] = g;
+    data[o + 2] = b;
+    data[o + 3] = a;
+  }
+  return data;
+}
+
+void _setPixel(
+  Uint8List data,
+  int width,
+  int x,
+  int y,
+  int r,
+  int g,
+  int b,
+  int a,
+) {
+  final int o = ((y * width) + x) * 4;
+  data[o] = r;
+  data[o + 1] = g;
+  data[o + 2] = b;
+  data[o + 3] = a;
+}
+
+/// Draws a 1px closed dark border rectangle from `(left, top)` to
+/// `(right, bottom)` inclusive.
+void _drawClosedBorder(
+  Uint8List data,
+  int width, {
+  required int left,
+  required int top,
+  required int right,
+  required int bottom,
+}) {
+  for (int x = left; x <= right; x++) {
+    _setPixel(data, width, x, top, 20, 20, 20, 255);
+    _setPixel(data, width, x, bottom, 20, 20, 20, 255);
+  }
+  for (int y = top; y <= bottom; y++) {
+    _setPixel(data, width, left, y, 20, 20, 20, 255);
+    _setPixel(data, width, right, y, 20, 20, 20, 255);
+  }
+}
+
+bool _isFilledInOutput(FloodFillOutput output, int x, int y) {
+  if (x < output.boundsX ||
+      x >= output.boundsX + output.boundsWidth ||
+      y < output.boundsY ||
+      y >= output.boundsY + output.boundsHeight) {
+    return false;
+  }
+  final int localX = x - output.boundsX;
+  final int localY = y - output.boundsY;
+  final int alphaOffset = ((localY * output.boundsWidth) + localX) * 4 + 3;
+  return output.rgba[alphaOffset] > 0;
+}
+
+void main() {
+  group('scanlineFloodFill', () {
+    test('fills closed interior region completely without leaking outside border', () {
+      const int width = 32;
+      const int height = 32;
+      final Uint8List buffer = _createBuffer(width, height);
+
+      // Closed box: border at x=8..23, y=8..23; interior is x=9..22, y=9..22 (14x14 = 196 px).
+      _drawClosedBorder(
+        buffer,
+        width,
+        left: 8,
+        top: 8,
+        right: 23,
+        bottom: 23,
+      );
+
+      final FloodFillOutput? output = scanlineFloodFill(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: width,
+          height: height,
+          seedX: 15,
+          seedY: 15,
+          fillArgb: 0xFF2563EB,
+          tolerance: 0.1,
+          dilatePixels: 0,
+        ),
+      );
+
+      expect(output, isNotNull);
+      expect(output!.boundsX, equals(9));
+      expect(output.boundsY, equals(9));
+      expect(output.boundsWidth, equals(14));
+      expect(output.boundsHeight, equals(14));
+      expect(output.filledPixelCount, equals(14 * 14));
+
+      // Every interior pixel must be filled with exact RGB(0x25, 0x63, 0xEB).
+      for (int y = 9; y <= 22; y++) {
+        for (int x = 9; x <= 22; x++) {
+          expect(_isFilledInOutput(output, x, y), isTrue);
+        }
+      }
+      expect(output.rgba[0], equals(0x25));
+      expect(output.rgba[1], equals(0x63));
+      expect(output.rgba[2], equals(0xEB));
+      expect(output.rgba[3], equals(0xFF));
+
+      // Border and exterior pixels must NOT be filled.
+      expect(_isFilledInOutput(output, 8, 15), isFalse);
+      expect(_isFilledInOutput(output, 23, 15), isFalse);
+      expect(_isFilledInOutput(output, 0, 0), isFalse);
+      expect(_isFilledInOutput(output, 30, 30), isFalse);
+    });
+
+    test('dilatePixels expands 1px onto anti-aliased border without leaking outside', () {
+      const int width = 32;
+      const int height = 32;
+      final Uint8List buffer = _createBuffer(width, height);
+      _drawClosedBorder(
+        buffer,
+        width,
+        left: 8,
+        top: 8,
+        right: 23,
+        bottom: 23,
+      );
+
+      final FloodFillOutput? output = scanlineFloodFill(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: width,
+          height: height,
+          seedX: 15,
+          seedY: 15,
+          fillArgb: 0xFF16A34A,
+          tolerance: 0.1,
+          dilatePixels: 1,
+        ),
+      );
+
+      expect(output, isNotNull);
+      // 1px dilation covers border edge (8..23) but NEVER leaks to exterior (7 or 24).
+      expect(output!.boundsX, equals(8));
+      expect(output.boundsY, equals(8));
+      expect(output.boundsWidth, equals(16));
+      expect(output.boundsHeight, equals(16));
+      expect(_isFilledInOutput(output, 8, 15), isTrue);
+      expect(_isFilledInOutput(output, 7, 15), isFalse);
+      expect(_isFilledInOutput(output, 24, 15), isFalse);
+      expect(_isFilledInOutput(output, 0, 0), isFalse);
+    });
+
+    test('respects color tolerance threshold for shaded pixels', () {
+      const int width = 20;
+      const int height = 20;
+      final Uint8List buffer = _createBuffer(width, height);
+      _drawClosedBorder(
+        buffer,
+        width,
+        left: 2,
+        top: 2,
+        right: 17,
+        bottom: 17,
+      );
+
+      // Paint a lightly shaded band inside the box (diff ~30 per channel vs 255).
+      for (int y = 3; y <= 16; y++) {
+        _setPixel(buffer, width, 10, y, 225, 225, 225, 255);
+      }
+
+      // Low tolerance (~5% = 13/255) stops at the shaded divider at x=10.
+      final FloodFillOutput? strictFill = scanlineFloodFill(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: width,
+          height: height,
+          seedX: 5,
+          seedY: 10,
+          fillArgb: 0xFFDC2626,
+          tolerance: 0.05,
+          dilatePixels: 0,
+        ),
+      );
+      expect(strictFill, isNotNull);
+      expect(_isFilledInOutput(strictFill!, 5, 10), isTrue);
+      expect(_isFilledInOutput(strictFill, 14, 10), isFalse);
+
+      // Higher tolerance (~20% = 51/255) crosses the lightly shaded band
+      // while still stopping at the dark border (diff = 235).
+      final FloodFillOutput? tolerantFill = scanlineFloodFill(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: width,
+          height: height,
+          seedX: 5,
+          seedY: 10,
+          fillArgb: 0xFFDC2626,
+          tolerance: 0.20,
+          dilatePixels: 0,
+        ),
+      );
+      expect(tolerantFill, isNotNull);
+      expect(_isFilledInOutput(tolerantFill!, 5, 10), isTrue);
+      expect(_isFilledInOutput(tolerantFill, 14, 10), isTrue);
+      expect(_isFilledInOutput(tolerantFill, 0, 0), isFalse);
+    });
+
+    test('executes cleanly off-thread via runFloodFillInIsolate', () async {
+      const int width = 24;
+      const int height = 24;
+      final Uint8List buffer = _createBuffer(width, height);
+      _drawClosedBorder(
+        buffer,
+        width,
+        left: 4,
+        top: 4,
+        right: 19,
+        bottom: 19,
+      );
+
+      final FloodFillOutput? output = await runFloodFillInIsolate(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: width,
+          height: height,
+          seedX: 12,
+          seedY: 12,
+          fillArgb: 0xFF9333EA,
+          tolerance: 0.15,
+          dilatePixels: 0,
+        ),
+      );
+
+      expect(output, isNotNull);
+      expect(output!.filledPixelCount, equals(14 * 14));
+      expect(_isFilledInOutput(output, 12, 12), isTrue);
+      expect(_isFilledInOutput(output, 1, 1), isFalse);
+    });
+
+    test('returns null for out-of-bounds seed coordinates', () {
+      final Uint8List buffer = _createBuffer(8, 8);
+      final FloodFillOutput? output = scanlineFloodFill(
+        FloodFillRequest(
+          referenceRgba: buffer,
+          width: 8,
+          height: 8,
+          seedX: -1,
+          seedY: 4,
+          fillArgb: 0xFF000000,
+        ),
+      );
+      expect(output, isNull);
+    });
+  });
+}

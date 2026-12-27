@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/brush_type.dart';
+import '../models/symmetry_mode.dart';
 import '../sync/sync_service.dart';
 
 /// Ergonomic, compact floating toolbar for Android tablets that adapts cleanly
@@ -22,16 +23,21 @@ class FloatingToolbar extends StatelessWidget {
     required this.isStrokeSettingsOpen,
     this.isLayersPanelOpen = false,
     this.isTemplatesPanelOpen = false,
+    this.isSymmetryPanelOpen = false,
     this.isSyncPanelOpen = false,
     this.isEyedropperActive = false,
+    this.isFillToolActive = false,
+    this.symmetryMode = SymmetryMode.off,
     this.syncSessionInfo = SyncSessionInfo.disconnected,
     this.axis = Axis.horizontal,
     required this.onBrushSelected,
+    this.onToggleFillTool,
     required this.onToggleColorPicker,
     this.onToggleEyedropper,
     required this.onToggleStrokeSettings,
     this.onToggleLayersPanel,
     this.onToggleTemplatesPanel,
+    this.onToggleSymmetryPanel,
     this.onToggleSyncPanel,
     this.onOpenProjectsGallery,
     this.onOpenExportDialog,
@@ -81,11 +87,20 @@ class FloatingToolbar extends StatelessWidget {
   /// Whether the templates panel is currently visible.
   final bool isTemplatesPanelOpen;
 
+  /// Whether the symmetry panel is currently visible.
+  final bool isSymmetryPanelOpen;
+
   /// Whether the real-time session panel is currently visible.
   final bool isSyncPanelOpen;
 
   /// Whether the eyedropper pixel-sampling tool is currently active.
   final bool isEyedropperActive;
+
+  /// Whether the paint-bucket flood-fill tool is currently active.
+  final bool isFillToolActive;
+
+  /// Currently active symmetry mode (highlights the symmetry icon when active).
+  final SymmetryMode symmetryMode;
 
   /// Latest real-time sync connection status for the discreet toolbar badge.
   final SyncSessionInfo syncSessionInfo;
@@ -96,6 +111,9 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when a brush icon is tapped.
   final ValueChanged<BrushType> onBrushSelected;
+
+  /// Called when the paint-bucket fill button is tapped.
+  final VoidCallback? onToggleFillTool;
 
   /// Called when the color swatch button is tapped.
   final VoidCallback onToggleColorPicker;
@@ -111,6 +129,9 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when the templates panel button is tapped.
   final VoidCallback? onToggleTemplatesPanel;
+
+  /// Called when the symmetry panel button is tapped.
+  final VoidCallback? onToggleSymmetryPanel;
 
   /// Called when the session/connect button is tapped.
   final VoidCallback? onToggleSyncPanel;
@@ -184,30 +205,50 @@ class FloatingToolbar extends StatelessWidget {
         buttonKey: const Key('brush_pen'),
         icon: Icons.drive_file_rename_outline,
         tooltip: BrushType.pen.label,
-        isSelected: selectedBrush == BrushType.pen,
+        isSelected:
+            !isFillToolActive &&
+            !isEyedropperActive &&
+            selectedBrush == BrushType.pen,
         onTap: () => onBrushSelected(BrushType.pen),
       ),
       _BrushButton(
         buttonKey: const Key('brush_pencil'),
         icon: Icons.draw_outlined,
         tooltip: BrushType.pencil.label,
-        isSelected: selectedBrush == BrushType.pencil,
+        isSelected:
+            !isFillToolActive &&
+            !isEyedropperActive &&
+            selectedBrush == BrushType.pencil,
         onTap: () => onBrushSelected(BrushType.pencil),
       ),
       _BrushButton(
         buttonKey: const Key('brush_marker'),
         icon: Icons.brush_outlined,
         tooltip: BrushType.marker.label,
-        isSelected: selectedBrush == BrushType.marker,
+        isSelected:
+            !isFillToolActive &&
+            !isEyedropperActive &&
+            selectedBrush == BrushType.marker,
         onTap: () => onBrushSelected(BrushType.marker),
       ),
       _BrushButton(
         buttonKey: const Key('brush_eraser'),
         icon: Icons.auto_fix_normal,
         tooltip: BrushType.eraser.label,
-        isSelected: selectedBrush == BrushType.eraser,
+        isSelected:
+            !isFillToolActive &&
+            !isEyedropperActive &&
+            selectedBrush == BrushType.eraser,
         onTap: () => onBrushSelected(BrushType.eraser),
       ),
+      if (onToggleFillTool != null)
+        _BrushButton(
+          buttonKey: const Key('tool_fill_button'),
+          icon: Icons.format_color_fill_outlined,
+          tooltip: 'Bote de pintura',
+          isSelected: isFillToolActive,
+          onTap: onToggleFillTool!,
+        ),
 
       _ToolbarDivider(axis: axis),
 
@@ -360,6 +401,15 @@ class FloatingToolbar extends StatelessWidget {
             tooltip: 'Plantillas',
             isSelected: isTemplatesPanelOpen,
             onTap: onToggleTemplatesPanel!,
+          ),
+        if (onToggleSymmetryPanel != null)
+          _BrushButton(
+            buttonKey: const Key('symmetry_panel_button'),
+            icon: Icons.flip,
+            tooltip: 'Simetría (${symmetryMode.label})',
+            isSelected:
+                isSymmetryPanelOpen || symmetryMode != SymmetryMode.off,
+            onTap: onToggleSymmetryPanel!,
           ),
       ],
 

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/drawing_layer.dart';
+import '../models/layer_blend_mode.dart';
 import '../state/layer_manager.dart';
 import '../sync/sync_message.dart';
 
@@ -50,7 +51,7 @@ class LayersPanel extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 332, maxHeight: 440),
+        constraints: const BoxConstraints(maxWidth: 348, maxHeight: 470),
         child: Padding(
           padding: const EdgeInsets.all(14),
           child: Column(
@@ -163,6 +164,18 @@ class LayersPanel extends StatelessWidget {
                           );
                         }
                       },
+                      onToggleAlphaLock: () {
+                        layerManager.toggleAlphaLock(layer.id);
+                        final DrawingLayer? updated = layerManager.getById(
+                          layer.id,
+                        );
+                        if (updated != null) {
+                          onLocalLayerChanged?.call(
+                            LayerUpdateAction.update,
+                            layer: updated,
+                          );
+                        }
+                      },
                       onDelete: () => onDeleteLayer(layer.id),
                     );
                   },
@@ -174,7 +187,61 @@ class LayersPanel extends StatelessWidget {
                 height: 1,
                 color: colors.outlineVariant.withValues(alpha: 0.6),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
+
+              // Blend mode selector for selected layer
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Text(
+                    'Fusión',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  DropdownButtonHideUnderline(
+                    child: DropdownButton<LayerBlendMode>(
+                      key: const Key('layer_blend_mode_dropdown'),
+                      value: activeLayer.blendMode,
+                      isDense: true,
+                      borderRadius: BorderRadius.circular(12),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.onSurface,
+                      ),
+                      items: LayerBlendMode.values
+                          .map<DropdownMenuItem<LayerBlendMode>>(
+                            (LayerBlendMode mode) =>
+                                DropdownMenuItem<LayerBlendMode>(
+                                  value: mode,
+                                  child: Text(mode.label),
+                                ),
+                          )
+                          .toList(growable: false),
+                      onChanged: (LayerBlendMode? next) {
+                        if (next == null) {
+                          return;
+                        }
+                        layerManager.setBlendMode(activeLayer.id, next);
+                        final DrawingLayer? updated = layerManager.getById(
+                          activeLayer.id,
+                        );
+                        if (updated != null) {
+                          onLocalLayerChanged?.call(
+                            LayerUpdateAction.update,
+                            layer: updated,
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ),
+
+              const SizedBox(height: 6),
 
               // Opacity slider for selected layer
               Row(
@@ -245,6 +312,7 @@ class _LayerRowTile extends StatelessWidget {
     required this.onMoveDown,
     required this.onToggleVisibility,
     required this.onToggleLock,
+    required this.onToggleAlphaLock,
     required this.onDelete,
   });
 
@@ -259,6 +327,7 @@ class _LayerRowTile extends StatelessWidget {
   final VoidCallback onMoveDown;
   final VoidCallback onToggleVisibility;
   final VoidCallback onToggleLock;
+  final VoidCallback onToggleAlphaLock;
   final VoidCallback onDelete;
 
   IconData _leadingIcon() {
@@ -339,6 +408,8 @@ class _LayerRowTile extends StatelessWidget {
                       ),
                       Text(
                         '${(layer.opacity * 100).round()}%'
+                        '${layer.blendMode != LayerBlendMode.normal ? ' · ${layer.blendMode.label}' : ''}'
+                        '${layer.alphaLock ? ' · Alfa' : ''}'
                         '${layer.isTemplateLayer ? ' · Plantilla' : ''}'
                         '${layer.isLocked ? ' · Bloqueada' : ''}',
                         maxLines: 1,
@@ -365,6 +436,16 @@ class _LayerRowTile extends StatelessWidget {
                   enabled: canMoveDown,
                   onTap: onMoveDown,
                 ),
+                if (!layer.isTemplateLayer)
+                  _MiniIconButton(
+                    buttonKey: Key('layer_alpha_lock_${layer.id}'),
+                    icon: Icons.tonality,
+                    tooltip: layer.alphaLock
+                        ? 'Desactivar bloqueo alfa'
+                        : 'Activar bloqueo alfa',
+                    highlighted: layer.alphaLock,
+                    onTap: onToggleAlphaLock,
+                  ),
                 _MiniIconButton(
                   buttonKey: Key('layer_visibility_${layer.id}'),
                   icon: layer.isVisible

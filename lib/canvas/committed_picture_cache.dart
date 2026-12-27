@@ -1,6 +1,8 @@
 import 'dart:ui' as ui;
 
+import '../models/fill_operation.dart';
 import '../models/stroke.dart';
+import 'fill_image_cache.dart';
 import 'stroke_painter.dart';
 
 class _CachedLayerPicture {
@@ -10,23 +12,29 @@ class _CachedLayerPicture {
   final ui.Picture picture;
 }
 
-/// Caches finalized per-layer vector strokes as GPU-ready [ui.Picture] display
-/// lists so 120Hz pinch-zoom/pan and unaffected layers never re-build paths on
-/// every frame, strictly disposing old [ui.Picture] instances on invalidation.
+/// Caches finalized per-layer strokes and flood fills as GPU-ready [ui.Picture]
+/// display lists, strictly disposing old [ui.Picture] handles on invalidation
+/// or disposal.
 class CommittedPictureCache {
   final Map<String, _CachedLayerPicture> _cache =
       <String, _CachedLayerPicture>{};
 
-  /// Returns a cached [ui.Picture] for [layerId] containing all [strokes]
-  /// rendered with [layerOpacity], recording a new picture only when strokes or
-  /// [layerOpacity] actually change.
+  /// Returns a cached [ui.Picture] for [layerId] containing all [strokes] and
+  /// [fills] rendered in chronological order with [layerOpacity].
   ui.Picture getOrRecord({
     required String layerId,
     required List<Stroke> strokes,
+    List<FillOperation> fills = const <FillOperation>[],
+    FillImageCache? fillImageCache,
     required double layerOpacity,
     required StrokeRenderer renderer,
   }) {
-    final int signature = _computeSignature(strokes, layerOpacity);
+    final int signature = _computeSignature(
+      strokes: strokes,
+      fills: fills,
+      fillImageCache: fillImageCache,
+      layerOpacity: layerOpacity,
+    );
     final _CachedLayerPicture? existing = _cache[layerId];
     if (existing != null && existing.signature == signature) {
       return existing.picture;
@@ -36,13 +44,54 @@ class CommittedPictureCache {
 
     final ui.PictureRecorder recorder = ui.PictureRecorder();
     final ui.Canvas recordCanvas = ui.Canvas(recorder);
-    for (final Stroke stroke in strokes) {
-      renderer.paintStroke(
-        recordCanvas,
-        stroke,
-        layerOpacity: layerOpacity,
-      );
+
+    if (fills.isEmpty) {
+      for (final Stroke stroke in strokes) {
+        renderer.paintStroke(
+          recordCanvas,
+          stroke,
+          layerOpacity: layerOpacity,
+        );
+      }
+    } else {
+      // Interleave strokes and fills strictly by timestamp so fills drawn
+      // under or over strokes preserve exact visual layering.
+      int si = 0;
+      int fi = 0;
+      while (si < strokes.length || fi < fills.length) {
+        final bool takeStroke =
+            fi >= fills.length ||
+            (si < strokes.length && strokes[si].timestamp <= fills[fi].timestamp);
+        if (takeStroke) {
+          renderer.paintStroke(
+            recordCanvas,
+            strokes[si++],
+            layerOpacity: layerOpacity,
+          );
+        } else {
+          final FillOperation fill = fills[fi++];
+          final CachedFillLayer? cached = fillImageCache?.get(fill.id);
+          if (cached != null) {
+            final ui.Rect src = ui.Rect.fromLTWH(
+              0,
+              0,
+              cached.image.width.toDouble(),
+              cached.image.height.toDouble(),
+            );
+            final double alpha = (fill.opacity * layerOpacity).clamp(0.0, 1.0);
+            recordCanvas.drawImageRect(
+              cached.image,
+              src,
+              cached.sceneRect,
+              ui.Paint()
+                ..color = ui.Color.fromRGBO(0, 0, 0, alpha)
+                ..filterQuality = ui.FilterQuality.medium,
+            );
+          }
+        }
+      }
     }
+
     final ui.Picture picture = recorder.endRecording();
     _cache[layerId] = _CachedLayerPicture(
       signature: signature,
@@ -70,7 +119,12 @@ class CommittedPictureCache {
     _cache.clear();
   }
 
-  int _computeSignature(List<Stroke> strokes, double layerOpacity) {
+  int _computeSignature({
+    required List<Stroke> strokes,
+    required List<FillOperation> fills,
+    required FillImageCache? fillImageCache,
+    required double layerOpacity,
+  }) {
     final int quantizedOpacity = (layerOpacity.clamp(0.0, 1.0) * 1000).round();
     return Object.hash(
       quantizedOpacity,
@@ -84,8 +138,21 @@ class CommittedPictureCache {
             s.brushType,
             s.opacity,
             s.isEraser,
+            s.clipToAlpha,
           ),
         ),
+      ),
+      Object.hashAll(
+        fills.map<int>((FillOperation f) {
+          final CachedFillLayer? cached = fillImageCache?.get(f.id);
+          return Object.hash(
+            f.id,
+            f.color.toARGB32(),
+            f.opacity,
+            cached?.image.width,
+            cached?.image.height,
+          );
+        }),
       ),
     );
   }

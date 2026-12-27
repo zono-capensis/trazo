@@ -4,6 +4,7 @@ import 'dart:ui' show Color;
 import 'package:flutter/foundation.dart' show ChangeNotifier, immutable;
 
 import '../models/brush_type.dart';
+import '../models/symmetry_mode.dart';
 
 /// Immutable configuration for an individual brush tool.
 @immutable
@@ -70,6 +71,10 @@ class ToolController extends ChangeNotifier {
        _stylusOnly = initialStylusOnly,
        _quickShapeEnabled = initialQuickShapeEnabled,
        _eyedropperActive = false,
+       _fillToolActive = false,
+       _fillTolerance = 0.18,
+       _symmetryMode = SymmetryMode.off,
+       _radialAxes = 6,
        _recentColors = <Color>[initialColor],
        _presets = <BrushType, BrushPreset>{
          BrushType.pen: const BrushPreset(strokeWidth: 3.5, opacity: 1.0),
@@ -101,6 +106,10 @@ class ToolController extends ChangeNotifier {
   bool _stylusOnly;
   bool _quickShapeEnabled;
   bool _eyedropperActive;
+  bool _fillToolActive;
+  double _fillTolerance;
+  SymmetryMode _symmetryMode;
+  int _radialAxes;
 
   /// Currently active brush tool.
   BrushType get brushType => _brushType;
@@ -126,16 +135,29 @@ class ToolController extends ChangeNotifier {
   /// Whether the eyedropper color-sampling mode is currently active.
   bool get eyedropperActive => _eyedropperActive;
 
+  /// Whether the flood-fill paint bucket tool is currently active.
+  bool get fillToolActive => _fillToolActive;
+
+  /// Color tolerance (`0.0..0.8`) used by the flood-fill paint bucket tool.
+  double get fillTolerance => _fillTolerance;
+
+  /// Active mirror / symmetry drawing mode.
+  SymmetryMode get symmetryMode => _symmetryMode;
+
+  /// Number of rotational symmetry axes when [symmetryMode] is `radial`.
+  int get radialAxes => _radialAxes;
+
   /// Most recently used colors (most recent first, deduplicated).
   List<Color> get recentColors => UnmodifiableListView<Color>(_recentColors);
 
-  /// Switches the active brush tool (and exits eyedropper mode if active).
+  /// Switches the active brush tool (and exits eyedropper/fill mode if active).
   void selectBrush(BrushType brush) {
-    if (_brushType == brush && !_eyedropperActive) {
+    if (_brushType == brush && !_eyedropperActive && !_fillToolActive) {
       return;
     }
     _brushType = brush;
     _eyedropperActive = false;
+    _fillToolActive = false;
     notifyListeners();
   }
 
@@ -192,6 +214,55 @@ class ToolController extends ChangeNotifier {
       return;
     }
     _eyedropperActive = active;
+    if (active) {
+      _fillToolActive = false;
+    }
+    notifyListeners();
+  }
+
+  /// Toggles the flood-fill paint bucket tool.
+  void toggleFillTool() {
+    setFillToolActive(!_fillToolActive);
+  }
+
+  /// Enables or disables the flood-fill paint bucket tool.
+  void setFillToolActive(bool active) {
+    if (_fillToolActive == active) {
+      return;
+    }
+    _fillToolActive = active;
+    if (active) {
+      _eyedropperActive = false;
+    }
+    notifyListeners();
+  }
+
+  /// Updates flood-fill color tolerance (`0.0..0.8`).
+  void setFillTolerance(double tolerance) {
+    final double clamped = tolerance.clamp(0.0, 0.8);
+    if (_fillTolerance == clamped) {
+      return;
+    }
+    _fillTolerance = clamped;
+    notifyListeners();
+  }
+
+  /// Sets the active mirror / symmetry drawing mode.
+  void setSymmetryMode(SymmetryMode mode) {
+    if (_symmetryMode == mode) {
+      return;
+    }
+    _symmetryMode = mode;
+    notifyListeners();
+  }
+
+  /// Sets the number of radial axes (`4`, `6`, `8`) for radial symmetry.
+  void setRadialAxes(int axes) {
+    final int clamped = axes.clamp(2, 12);
+    if (_radialAxes == clamped) {
+      return;
+    }
+    _radialAxes = clamped;
     notifyListeners();
   }
 

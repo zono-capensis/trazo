@@ -127,8 +127,10 @@ enum _ActivePopover {
   none,
   colorPicker,
   strokeSettings,
+  fillSettings,
   layers,
   templates,
+  symmetry,
   syncSession,
 }
 
@@ -183,6 +185,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   late final DrawingController _drawingController;
   final LayerManager _layerManager = LayerManager();
   final ReferenceImageCache _referenceImageCache = ReferenceImageCache();
+  final FillImageCache _fillImageCache = FillImageCache();
   final ToolController _toolController = ToolController();
   final TransformationController _transformationController =
       TransformationController();
@@ -288,6 +291,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       updatedAt: DateTime.now().toUtc(),
       layers: _layerManager.layers,
       strokes: _drawingHistory.strokes,
+      fills: _drawingHistory.fills,
     );
   }
 
@@ -297,7 +301,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     _currentDocumentTitle = document.title;
     _currentDocumentCreatedAt = document.createdAt;
     _layerManager.loadLayers(document.layers);
-    _drawingHistory.replaceAllStrokes(document.strokes);
+    _drawingHistory.replaceAllStrokes(document.strokes, fills: document.fills);
     _transformationController.value = Matrix4.identity();
 
     for (final DrawingLayer layer in document.layers) {
@@ -326,6 +330,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     _drawingHistory.dispose();
     _layerManager.dispose();
     _referenceImageCache.dispose();
+    _fillImageCache.dispose();
     _toolController.dispose();
     _transformationController.dispose();
     super.dispose();
@@ -346,7 +351,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleBrushSelected(BrushType brush) {
-    if (_toolController.brushType == brush) {
+    if (!_toolController.fillToolActive &&
+        !_toolController.eyedropperActive &&
+        _toolController.brushType == brush) {
       setState(() {
         _activePopover = _activePopover == _ActivePopover.strokeSettings
             ? _ActivePopover.none
@@ -356,6 +363,21 @@ class _CanvasScreenState extends State<CanvasScreen> {
     }
     _toolController.selectBrush(brush);
     _closePopovers();
+  }
+
+  void _handleToggleFillTool() {
+    if (_toolController.fillToolActive) {
+      _togglePopover(_ActivePopover.fillSettings);
+      return;
+    }
+    _toolController.setFillToolActive(true);
+    _closePopovers();
+  }
+
+  void _handleFillCompleted(FillOperation fill) {
+    _toolController.recordUsedColor(fill.color);
+    _syncCoordinator.notifyLocalFill(fill);
+    _autoSaveController.scheduleSave();
   }
 
   void _togglePopover(_ActivePopover target) {
@@ -373,7 +395,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleLocalUndo() {
-    final Stroke? undone = _drawingController.undo();
+    final HistoryOperationOutcome? undone = _drawingController.undoOperation();
     if (undone != null) {
       _syncCoordinator.notifyLocalUndo(
         authorId: widget.localAuthorId,
@@ -384,7 +406,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleLocalRedo() {
-    final Stroke? redone = _drawingController.redo();
+    final HistoryOperationOutcome? redone = _drawingController.redoOperation();
     if (redone != null) {
       _syncCoordinator.notifyLocalRedo(
         authorId: widget.localAuthorId,
@@ -538,10 +560,12 @@ class _CanvasScreenState extends State<CanvasScreen> {
             final ExportResult result = await _exporter.renderToBytes(
               layers: _layerManager.layers,
               strokes: _drawingHistory.strokes,
+              fills: _drawingHistory.fills,
               logicalSize: viewportSize,
               options: options,
               documentTitle: _currentDocumentTitle,
               referenceImageCache: _referenceImageCache,
+              fillImageCache: _fillImageCache,
             );
             final File saved = await _exporter.saveExportToFile(result);
             return 'Guardado: ${saved.path.split('/').last}';
@@ -550,10 +574,12 @@ class _CanvasScreenState extends State<CanvasScreen> {
             await _exporter.exportAndShare(
               layers: _layerManager.layers,
               strokes: _drawingHistory.strokes,
+              fills: _drawingHistory.fills,
               logicalSize: viewportSize,
               options: options,
               documentTitle: _currentDocumentTitle,
               referenceImageCache: _referenceImageCache,
+              fillImageCache: _fillImageCache,
             );
           },
         );
@@ -718,6 +744,10 @@ class _CanvasScreenState extends State<CanvasScreen> {
         onStabilizationChanged: _toolController.setStabilization,
         onQuickShapeChanged: _toolController.setQuickShapeEnabled,
       ),
+      _ActivePopover.fillSettings => FillSettingsPanel(
+        tolerance: _toolController.fillTolerance,
+        onToleranceChanged: _toolController.setFillTolerance,
+      ),
       _ActivePopover.layers => LayersPanel(
         layerManager: _layerManager,
         onDeleteLayer: _handleDeleteLayer,
@@ -727,6 +757,12 @@ class _CanvasScreenState extends State<CanvasScreen> {
         layerManager: _layerManager,
         onImportReferenceImage: _handleImportReferenceImage,
         onLocalLayerChanged: _handleLocalLayerChanged,
+      ),
+      _ActivePopover.symmetry => SymmetryPanel(
+        symmetryMode: _toolController.symmetryMode,
+        radialAxes: _toolController.radialAxes,
+        onSymmetryModeChanged: _toolController.setSymmetryMode,
+        onRadialAxesChanged: _toolController.setRadialAxes,
       ),
       _ActivePopover.syncSession => SyncSessionPanel(
         sessionInfo: _syncCoordinator.sessionInfo,
@@ -760,8 +796,11 @@ class _CanvasScreenState extends State<CanvasScreen> {
         isStrokeSettingsOpen: _activePopover == _ActivePopover.strokeSettings,
         isLayersPanelOpen: _activePopover == _ActivePopover.layers,
         isTemplatesPanelOpen: _activePopover == _ActivePopover.templates,
+        isSymmetryPanelOpen: _activePopover == _ActivePopover.symmetry,
         isSyncPanelOpen: _activePopover == _ActivePopover.syncSession,
         isEyedropperActive: _toolController.eyedropperActive,
+        isFillToolActive: _toolController.fillToolActive,
+        symmetryMode: _toolController.symmetryMode,
         syncSessionInfo: _syncCoordinator.sessionInfo,
         axis: isVertical ? Axis.vertical : Axis.horizontal,
         onOpenProjectsGallery: _openProjectsGallery,
@@ -771,12 +810,14 @@ class _CanvasScreenState extends State<CanvasScreen> {
         onDragUpdate: _handleToolbarDragUpdate,
         onDragEnd: _handleToolbarDragEnd,
         onBrushSelected: _handleBrushSelected,
+        onToggleFillTool: _handleToggleFillTool,
         onToggleColorPicker: () => _togglePopover(_ActivePopover.colorPicker),
         onToggleEyedropper: _handleToggleEyedropper,
         onToggleStrokeSettings: () =>
             _togglePopover(_ActivePopover.strokeSettings),
         onToggleLayersPanel: () => _togglePopover(_ActivePopover.layers),
         onToggleTemplatesPanel: () => _togglePopover(_ActivePopover.templates),
+        onToggleSymmetryPanel: () => _togglePopover(_ActivePopover.symmetry),
         onToggleSyncPanel: () => _togglePopover(_ActivePopover.syncSession),
         onUndo: _handleLocalUndo,
         onRedo: _handleLocalRedo,
@@ -927,6 +968,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 transformationController: _transformationController,
                 layerManager: _layerManager,
                 referenceImageCache: _referenceImageCache,
+                fillImageCache: _fillImageCache,
                 authorId: widget.localAuthorId,
                 brushType: _toolController.brushType,
                 strokeColor: _toolController.color,
@@ -935,11 +977,16 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 stabilization: _toolController.stabilization,
                 quickShapeEnabled: _toolController.quickShapeEnabled,
                 eyedropperActive: _toolController.eyedropperActive,
+                fillToolActive: _toolController.fillToolActive,
+                fillTolerance: _toolController.fillTolerance,
+                symmetryMode: _toolController.symmetryMode,
+                radialAxes: _toolController.radialAxes,
                 stylusOnly: _toolController.stylusOnly,
                 onStrokeStarted: _syncCoordinator.notifyLocalStrokeStart,
                 onStrokePointAppended: _syncCoordinator.notifyLocalStrokePoint,
                 onStrokeCompleted: _handleStrokeCompleted,
                 onStrokeCancelled: _syncCoordinator.notifyLocalStrokeCancelled,
+                onFillCompleted: _handleFillCompleted,
                 onQuickShapeSnapped: _handleQuickShapeSnapped,
                 onColorPicked: _handleEyedropperColorPicked,
                 onTwoFingerTapUndo: _handleLocalUndo,

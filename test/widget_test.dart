@@ -21,10 +21,12 @@ class _StubCanvasExporter extends CanvasExporter {
   Future<ExportResult> renderToBytes({
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
+    List<FillOperation> fills = const <FillOperation>[],
     required Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
     ReferenceImageCache? referenceImageCache,
+    FillImageCache? fillImageCache,
   }) async {
     lastOptions = options;
     return ExportResult(
@@ -796,6 +798,103 @@ void main() {
         expect(snappedType, equals(QuickShapeType.line));
         expect(controller.strokes, hasLength(1));
         expect(controller.strokes.first.points, hasLength(2));
+      },
+    );
+
+    testWidgets(
+      'commits mirrored strokes under vertical symmetry and stamps clipToAlpha when active layer has alphaLock',
+      (WidgetTester tester) async {
+        final DrawingController controller = DrawingController();
+        final LayerManager layers = LayerManager();
+        layers.setAlphaLock(layers.activeLayerId, true);
+        addTearDown(() {
+          controller.dispose();
+          layers.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: controller,
+                layerManager: layers,
+                stylusOnly: true,
+                symmetryMode: SymmetryMode.vertical,
+              ),
+            ),
+          ),
+        );
+
+        final TestGesture stylus = await tester.startGesture(
+          const Offset(260, 220),
+          kind: PointerDeviceKind.stylus,
+        );
+        await stylus.moveTo(const Offset(310, 270));
+        await stylus.up();
+        await tester.pump();
+
+        expect(controller.strokes, hasLength(2));
+        expect(controller.strokes[0].clipToAlpha, isTrue);
+        expect(controller.strokes[1].clipToAlpha, isTrue);
+        expect(controller.strokes[1].id, endsWith('_sym_1'));
+      },
+    );
+
+    testWidgets(
+      'opens fill tolerance, symmetry panel, and layer alpha-lock / blend mode controls in TrazoApp',
+      (WidgetTester tester) async {
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        addTearDown(offlineQueue.dispose);
+
+        await tester.pumpWidget(
+          TrazoApp(
+            canvasRepository: repository,
+            offlineSyncQueue: offlineQueue,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // 1. Activate fill tool (1st tap), then open FillSettingsPanel (2nd tap).
+        await tester.ensureVisible(find.byKey(const Key('tool_fill_button')));
+        await tester.tap(find.byKey(const Key('tool_fill_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tool_fill_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(FillSettingsPanel), findsOneWidget);
+        expect(find.byKey(const Key('fill_tolerance_slider')), findsOneWidget);
+
+        // 2. Open SymmetryPanel and switch to Radial symmetry.
+        await tester.ensureVisible(
+          find.byKey(const Key('symmetry_panel_button')),
+        );
+        await tester.tap(find.byKey(const Key('symmetry_panel_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SymmetryPanel), findsOneWidget);
+        await tester.tap(find.byKey(const Key('symmetry_radial')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('radial_axes_8')), findsOneWidget);
+
+        // 3. Open LayersPanel and toggle Alpha Lock & Blend Mode.
+        await tester.ensureVisible(
+          find.byKey(const Key('layers_panel_button')),
+        );
+        await tester.tap(find.byKey(const Key('layers_panel_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(LayersPanel), findsOneWidget);
+        await tester.tap(
+          find.byKey(
+            const Key('layer_alpha_lock_${DrawingLayer.defaultLayerId}'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('layer_blend_mode_dropdown')),
+          findsOneWidget,
+        );
       },
     );
   });
