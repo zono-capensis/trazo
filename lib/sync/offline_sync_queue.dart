@@ -182,6 +182,8 @@ class OfflineSyncQueue extends ChangeNotifier {
         'stroke_delta:${message.strokeIdPayload ?? 'unknown'}:${message.timestamp}',
       SyncMessageType.strokeEnd =>
         'stroke_end:${message.strokeIdPayload ?? message.strokePayload?.id ?? message.timestamp}',
+      SyncMessageType.strokeBatch =>
+        'batch:${message.strokeBatchPayload?.id ?? message.timestamp}',
       SyncMessageType.fillOperation =>
         'fill:${message.fillPayload?.id ?? message.timestamp}',
       SyncMessageType.layerUpdate =>

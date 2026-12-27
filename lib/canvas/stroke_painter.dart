@@ -9,6 +9,7 @@ import 'dart:ui'
         Paint,
         PaintingStyle,
         Path,
+        PathMetric,
         Rect,
         Size,
         StrokeCap,
@@ -17,7 +18,7 @@ import 'dart:ui'
 import 'package:flutter/foundation.dart' show Listenable;
 import 'package:flutter/rendering.dart' show CustomPainter;
 import 'package:flutter/widgets.dart'
-    show Matrix4, MatrixUtils, TransformationController;
+    show Animation, Matrix4, MatrixUtils, TransformationController;
 
 import '../models/brush_type.dart';
 import '../models/canvas_template.dart';
@@ -26,11 +27,13 @@ import '../models/fill_operation.dart';
 import '../models/layer_blend_mode.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../models/stroke_transform.dart';
 import '../models/symmetry_mode.dart';
 import '../state/layer_manager.dart';
 import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
 import 'fill_image_cache.dart';
+import 'lasso_selection.dart';
 import 'pressure_normalizer.dart';
 import 'reference_image_cache.dart';
 import 'symmetry_engine.dart';
@@ -332,6 +335,7 @@ class CommittedStrokesPainter extends CustomPainter {
     required this.controller,
     this.transformationController,
     this.layerManager,
+    this.selectionController,
     this.referenceImageCache,
     this.fillImageCache,
     this.pictureCache,
@@ -342,6 +346,7 @@ class CommittedStrokesPainter extends CustomPainter {
            controller.committedListenable,
            transformationController,
            layerManager,
+           selectionController,
            referenceImageCache,
            fillImageCache,
          ]),
@@ -350,6 +355,7 @@ class CommittedStrokesPainter extends CustomPainter {
   final DrawingController controller;
   final TransformationController? transformationController;
   final LayerManager? layerManager;
+  final LassoSelectionController? selectionController;
   final ReferenceImageCache? referenceImageCache;
   final FillImageCache? fillImageCache;
   final CommittedPictureCache? pictureCache;
@@ -359,7 +365,13 @@ class CommittedStrokesPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final LayerManager? manager = layerManager;
-    final List<Stroke> allStrokes = controller.strokes;
+    final Set<String> excludedIds =
+        selectionController?.selectedStrokeIds ?? const <String>{};
+    final List<Stroke> allStrokes = excludedIds.isEmpty
+        ? controller.strokes
+        : controller.strokes
+              .where((Stroke s) => !excludedIds.contains(s.id))
+              .toList(growable: false);
     final List<FillOperation> allFills = controller.fills;
 
     if (manager == null) {
@@ -535,6 +547,7 @@ class CommittedStrokesPainter extends CustomPainter {
     return oldDelegate.controller != controller ||
         oldDelegate.transformationController != transformationController ||
         oldDelegate.layerManager != layerManager ||
+        oldDelegate.selectionController != selectionController ||
         oldDelegate.referenceImageCache != referenceImageCache ||
         oldDelegate.fillImageCache != fillImageCache ||
         oldDelegate.pictureCache != pictureCache ||
@@ -793,5 +806,245 @@ class SymmetryGuidePainter extends CustomPainter {
     return oldDelegate.symmetryMode != symmetryMode ||
         oldDelegate.radialAxes != radialAxes ||
         oldDelegate.transformationController != transformationController;
+  }
+}
+
+/// Renders the live freehand lasso contour ("marching ants"), transformed
+/// selected strokes preview, bounding box, four corner scale handles, and top
+/// rotation handle with zero `saveLayer` overhead.
+class LassoOverlayPainter extends CustomPainter {
+  /// Creates a [LassoOverlayPainter].
+  LassoOverlayPainter({
+    required this.selectionController,
+    this.transformationController,
+    this.layerManager,
+    this.marchingAntsAnimation,
+    this.renderer = const StrokeRenderer(),
+  }) : super(
+         repaint: Listenable.merge(<Listenable?>[
+           selectionController,
+           transformationController,
+           layerManager,
+           marchingAntsAnimation,
+         ]),
+       );
+
+  final LassoSelectionController selectionController;
+  final TransformationController? transformationController;
+  final LayerManager? layerManager;
+  final Animation<double>? marchingAntsAnimation;
+  final StrokeRenderer renderer;
+
+  double get _phase => marchingAntsAnimation?.value ?? 0.0;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!selectionController.isActive) {
+      return;
+    }
+
+    final Matrix4 viewMatrix =
+        transformationController?.value ?? Matrix4.identity();
+    final double viewScale = viewMatrix.getMaxScaleOnAxis().clamp(0.25, 10.0);
+
+    canvas.save();
+    canvas.transform(viewMatrix.storage);
+
+    if (selectionController.isDrawingLasso) {
+      _paintFreehandLasso(canvas, viewScale);
+    } else if (selectionController.hasSelection) {
+      _paintTransformedSelection(canvas, viewScale);
+    }
+
+    canvas.restore();
+  }
+
+  void _paintFreehandLasso(Canvas canvas, double viewScale) {
+    final List<Offset> pts = selectionController.lassoPoints;
+    if (pts.length < 2) {
+      return;
+    }
+
+    final Path contour = Path()..moveTo(pts.first.dx, pts.first.dy);
+    for (int i = 1; i < pts.length; i++) {
+      contour.lineTo(pts[i].dx, pts[i].dy);
+    }
+    if (pts.length >= 3) {
+      contour.close();
+      canvas.drawPath(
+        contour,
+        Paint()
+          ..color = const Color(0x1C60A5FA)
+          ..style = PaintingStyle.fill,
+      );
+    }
+
+    _drawMarchingAntsPath(canvas, contour, viewScale);
+  }
+
+  void _paintTransformedSelection(Canvas canvas, double viewScale) {
+    final Rect bounds = selectionController.originalBounds!;
+    final StrokeTransform transform = selectionController.transform;
+    final List<Stroke> strokes = selectionController.selectedStrokes;
+
+    // 1. Render selected strokes live with an O(1) Canvas matrix transform
+    //    (zero saveLayer, zero per-frame point allocations).
+    canvas.save();
+    canvas.translate(
+      transform.pivotX + transform.translateX,
+      transform.pivotY + transform.translateY,
+    );
+    canvas.rotate(transform.rotation);
+    canvas.scale(transform.scale, transform.scale);
+    canvas.translate(-transform.pivotX, -transform.pivotY);
+
+    final double layerOpacity = strokes.isNotEmpty
+        ? (layerManager?.getById(strokes.first.layerId)?.opacity ?? 1.0)
+        : 1.0;
+
+    for (final Stroke stroke in strokes) {
+      renderer.paintStroke(canvas, stroke, layerOpacity: layerOpacity);
+    }
+    canvas.restore();
+
+    // 2. Transformed bounding box with marching ants + subtle highlight tint.
+    final List<Offset> corners = LassoGeometry.transformedCorners(
+      bounds,
+      transform,
+    );
+    final Path boxPath = Path()
+      ..moveTo(corners[0].dx, corners[0].dy)
+      ..lineTo(corners[1].dx, corners[1].dy)
+      ..lineTo(corners[2].dx, corners[2].dy)
+      ..lineTo(corners[3].dx, corners[3].dy)
+      ..close();
+
+    canvas.drawPath(
+      boxPath,
+      Paint()
+        ..color = const Color(0x1260A5FA)
+        ..style = PaintingStyle.fill,
+    );
+    _drawMarchingAntsPath(canvas, boxPath, viewScale);
+
+    // 3. Top rotation stem & circular rotation handle.
+    final double stemLength = LassoGeometry.defaultRotateStemLength / viewScale;
+    final Offset topCenter = Offset(
+      (corners[0].dx + corners[1].dx) * 0.5,
+      (corners[0].dy + corners[1].dy) * 0.5,
+    );
+    final Offset rotatePos = LassoGeometry.rotationHandlePosition(
+      bounds,
+      transform,
+      stemLength: stemLength,
+    );
+
+    canvas.drawLine(
+      topCenter,
+      rotatePos,
+      Paint()
+        ..color = const Color(0xFF60A5FA)
+        ..strokeWidth = 1.6 / viewScale
+        ..style = PaintingStyle.stroke,
+    );
+
+    final double handleR = 8.5 / viewScale;
+    final Paint handleFill = Paint()
+      ..color = const Color(0xFF181A20)
+      ..style = PaintingStyle.fill;
+    final Paint handleBorder = Paint()
+      ..color = const Color(0xFF60A5FA)
+      ..strokeWidth = 2.0 / viewScale
+      ..style = PaintingStyle.stroke;
+
+    // Corner scale handles.
+    for (final Offset corner in corners) {
+      canvas.drawCircle(corner, handleR, handleFill);
+      canvas.drawCircle(corner, handleR, handleBorder);
+    }
+
+    // Top rotation handle (slightly accented).
+    final double rotateR = 10.0 / viewScale;
+    canvas.drawCircle(
+      rotatePos,
+      rotateR,
+      Paint()
+        ..color = const Color(0xFF2563EB)
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawCircle(
+      rotatePos,
+      rotateR,
+      Paint()
+        ..color = const Color(0xFFFFFFFF)
+        ..strokeWidth = 1.8 / viewScale
+        ..style = PaintingStyle.stroke,
+    );
+    // Crisp circular arc icon inside rotation handle.
+    final Rect arcRect = Rect.fromCircle(
+      center: rotatePos,
+      radius: 4.5 / viewScale,
+    );
+    canvas.drawArc(
+      arcRect,
+      -math.pi * 0.75,
+      math.pi * 1.4,
+      false,
+      Paint()
+        ..color = const Color(0xFFFFFFFF)
+        ..strokeWidth = 1.5 / viewScale
+        ..strokeCap = StrokeCap.round
+        ..style = PaintingStyle.stroke,
+    );
+  }
+
+  void _drawMarchingAntsPath(Canvas canvas, Path path, double viewScale) {
+    final double dashLen = 7.0 / viewScale;
+    final double gapLen = 5.0 / viewScale;
+    final double cycle = dashLen + gapLen;
+    final double phaseOffset = _phase * cycle;
+
+    // Dark backing stroke so dashed contour stays readable over both light
+    // canvas paper and dark strokes.
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = const Color(0xAA0F172A)
+        ..strokeWidth = 2.2 / viewScale
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    final Path dashed = Path();
+    for (final PathMetric metric in path.computeMetrics()) {
+      double distance = -cycle + phaseOffset;
+      while (distance < metric.length) {
+        final double start = distance.clamp(0.0, metric.length);
+        final double end = (distance + dashLen).clamp(0.0, metric.length);
+        if (end > start) {
+          dashed.addPath(metric.extractPath(start, end), Offset.zero);
+        }
+        distance += cycle;
+      }
+    }
+
+    canvas.drawPath(
+      dashed,
+      Paint()
+        ..color = const Color(0xFF93C5FD)
+        ..strokeWidth = 1.6 / viewScale
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant LassoOverlayPainter oldDelegate) {
+    return oldDelegate.selectionController != selectionController ||
+        oldDelegate.transformationController != transformationController ||
+        oldDelegate.layerManager != layerManager ||
+        oldDelegate.marchingAntsAnimation != marchingAntsAnimation ||
+        oldDelegate.renderer != renderer;
   }
 }

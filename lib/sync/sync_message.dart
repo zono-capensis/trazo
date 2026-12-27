@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show immutable;
 import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
 import '../models/stroke.dart';
+import '../models/stroke_batch_operation.dart';
 import '../models/stroke_point.dart';
 
 /// Protocol message types exchanged between synced Trazo clients.
@@ -13,6 +14,7 @@ enum SyncMessageType {
   strokeStart('stroke_start'),
   strokePointsDelta('stroke_points_delta'),
   strokeEnd('stroke_end'),
+  strokeBatch('stroke_batch'),
   fillOperation('fill_operation'),
   layerUpdate('layer_update'),
   undo('undo'),
@@ -232,6 +234,23 @@ class SyncMessage {
         'cancelled': cancelled,
         if (finalStroke != null) 'stroke': finalStroke.toJson(),
       },
+    );
+  }
+
+  /// Creates a `stroke_batch` message carrying a lasso transform, duplicate, or
+  /// delete batch mutation.
+  factory SyncMessage.strokeBatch({
+    required String roomCode,
+    required String senderId,
+    required StrokeBatchOperation operation,
+    int? timestamp,
+  }) {
+    return SyncMessage(
+      type: SyncMessageType.strokeBatch,
+      roomCode: roomCode,
+      senderId: senderId,
+      timestamp: timestamp ?? DateTime.now().microsecondsSinceEpoch,
+      payload: <String, dynamic>{'batch': operation.toJson()},
     );
   }
 
@@ -525,6 +544,15 @@ class SyncMessage {
       return const <String>{};
     }
     return raw.map<String>((dynamic item) => item as String).toSet();
+  }
+
+  /// Extracts [StrokeBatchOperation] from `stroke_batch` payloads.
+  StrokeBatchOperation? get strokeBatchPayload {
+    final Object? raw = payload['batch'];
+    if (raw is! Map) {
+      return null;
+    }
+    return StrokeBatchOperation.fromJson(Map<String, dynamic>.from(raw));
   }
 
   /// Extracts [FillOperation] from `fill_operation` payloads.

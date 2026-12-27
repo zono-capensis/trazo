@@ -24,12 +24,14 @@ import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../models/stroke_transform.dart';
 import '../models/symmetry_mode.dart';
 import '../state/layer_manager.dart';
 import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
 import 'fill_image_cache.dart';
 import 'flood_fill.dart';
+import 'lasso_selection.dart';
 import 'pressure_normalizer.dart';
 import 'quick_shape_detector.dart';
 import 'reference_image_cache.dart';
@@ -58,6 +60,7 @@ class DrawingCanvas extends StatefulWidget {
     this.controller,
     this.transformationController,
     this.layerManager,
+    this.selectionController,
     this.referenceImageCache,
     this.fillImageCache,
     this.pressureNormalizer = const PressureNormalizer(),
@@ -72,6 +75,7 @@ class DrawingCanvas extends StatefulWidget {
     this.quickShapeHoldDuration = const Duration(milliseconds: 450),
     this.eyedropperActive = false,
     this.fillToolActive = false,
+    this.lassoToolActive = false,
     this.fillTolerance = 0.18,
     this.symmetryMode = SymmetryMode.off,
     this.radialAxes = 6,
@@ -104,6 +108,10 @@ class DrawingCanvas extends StatefulWidget {
   /// Optional layer manager governing z-order, visibility, lock, opacity, and
   /// template layers.
   final LayerManager? layerManager;
+
+  /// Optional external controller managing freehand lasso selection and live
+  /// transform preview.
+  final LassoSelectionController? selectionController;
 
   /// Optional decoded image cache for imported reference image layers.
   final ReferenceImageCache? referenceImageCache;
@@ -150,6 +158,10 @@ class DrawingCanvas extends StatefulWidget {
   /// When `true`, pointer taps execute a fast scanline flood fill off the UI
   /// isolate instead of drawing freehand strokes.
   final bool fillToolActive;
+
+  /// When `true`, pointer input draws a freehand lasso contour or drags the
+  /// active selection transform box handles (move, scale, rotate).
+  final bool lassoToolActive;
 
   /// Color tolerance (`0.0..1.0`) for flood-fill operations.
   final double fillTolerance;
@@ -207,7 +219,8 @@ class DrawingCanvas extends StatefulWidget {
   State<DrawingCanvas> createState() => _DrawingCanvasState();
 }
 
-class _DrawingCanvasState extends State<DrawingCanvas> {
+class _DrawingCanvasState extends State<DrawingCanvas>
+    with SingleTickerProviderStateMixin {
   static const double _minScenePointDistanceSquared = 0.25; // 0.5 logical px
   static const double _multiTapSlopPixels = 18.0;
   static const Duration _multiTapMaxDuration = Duration(milliseconds: 300);
@@ -220,13 +233,26 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   DrawingController? _ownedController;
   TransformationController? _ownedTransformController;
   FillImageCache? _ownedFillCache;
+  LassoSelectionController? _ownedSelectionController;
+
+  late final AnimationController _marchingAntsController;
 
   DrawingController get _controller => widget.controller ?? _ownedController!;
   TransformationController get _transformController =>
       widget.transformationController ?? _ownedTransformController!;
   FillImageCache get _fillCache => widget.fillImageCache ?? _ownedFillCache!;
+  LassoSelectionController get _selectionController =>
+      widget.selectionController ?? _ownedSelectionController!;
 
   bool _fillBusy = false;
+
+  // Lasso / Transform box interactive pointer tracking
+  int? _lassoPointerId;
+  TransformHandleHit _activeTransformHandle = TransformHandleHit.none;
+  Offset? _transformStartScene;
+  StrokeTransform? _transformStartValue;
+  double? _scaleStartDistance;
+  double? _rotateStartAngle;
 
   int? _activeDrawingPointerId;
   PointerDeviceKind? _activeDrawingPointerKind;
@@ -274,6 +300,15 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     if (widget.fillImageCache == null) {
       _ownedFillCache = FillImageCache();
     }
+    if (widget.selectionController == null) {
+      _ownedSelectionController = LassoSelectionController();
+    }
+    _marchingAntsController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 750),
+    );
+    _selectionController.addListener(_syncMarchingAntsTicker);
+    _syncMarchingAntsTicker();
     _stabilizer = StrokeStabilizer(stabilization: widget.stabilization);
     _strokeRenderer = StrokeRenderer(
       pressureNormalizer: widget.pressureNormalizer,
@@ -316,8 +351,27 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       _stabilizer.stabilization = widget.stabilization;
     }
 
+    if (oldWidget.selectionController != widget.selectionController) {
+      (oldWidget.selectionController ?? _ownedSelectionController)
+          ?.removeListener(_syncMarchingAntsTicker);
+      if (oldWidget.selectionController == null) {
+        _ownedSelectionController?.dispose();
+        _ownedSelectionController = null;
+      }
+      if (widget.selectionController == null) {
+        _ownedSelectionController = LassoSelectionController();
+      }
+      _selectionController.addListener(_syncMarchingAntsTicker);
+      _syncMarchingAntsTicker();
+      _resetLassoPointer();
+    }
+
     if (oldWidget.eyedropperActive && !widget.eyedropperActive) {
       _clearEyedropperState();
+    }
+
+    if (oldWidget.lassoToolActive && !widget.lassoToolActive) {
+      _resetLassoPointer();
     }
 
     if (!oldWidget.stylusOnly &&
@@ -332,11 +386,33 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   @override
   void dispose() {
     _cancelQuickShapeTimer();
+    _selectionController.removeListener(_syncMarchingAntsTicker);
+    _marchingAntsController.dispose();
     _pictureCache.dispose();
+    _ownedSelectionController?.dispose();
     _ownedFillCache?.dispose();
     _ownedController?.dispose();
     _ownedTransformController?.dispose();
     super.dispose();
+  }
+
+  void _syncMarchingAntsTicker() {
+    if (_selectionController.isActive) {
+      if (!_marchingAntsController.isAnimating) {
+        _marchingAntsController.repeat();
+      }
+    } else if (_marchingAntsController.isAnimating) {
+      _marchingAntsController.stop();
+    }
+  }
+
+  void _resetLassoPointer() {
+    _lassoPointerId = null;
+    _activeTransformHandle = TransformHandleHit.none;
+    _transformStartScene = null;
+    _transformStartValue = null;
+    _scaleStartDistance = null;
+    _rotateStartAngle = null;
   }
 
   void _cancelQuickShapeTimer() {
@@ -719,6 +795,27 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       return;
     }
 
+    // Lasso / Transform mode intercepts eligible drawing pointers cleanly while
+    // preserving two-finger touch zoom/pan/rotation and 2/3-finger undo/redo.
+    if (widget.lassoToolActive && _canPointerKindDraw(event)) {
+      final bool isTouch = event.kind == PointerDeviceKind.touch;
+      if (isTouch) {
+        _activeTouchPointers[event.pointer] = event.localPosition;
+        if (_activeTouchPointers.length >= 2) {
+          if (_lassoPointerId != null) {
+            if (_selectionController.isDrawingLasso) {
+              _selectionController.clearSelection();
+            }
+            _resetLassoPointer();
+          }
+          _beginViewportGestureIfReady();
+          return;
+        }
+      }
+      _startLassoOrTransformWithEvent(event);
+      return;
+    }
+
     final bool isStylus = PressureNormalizer.isStylusKind(event.kind);
 
     if (isStylus) {
@@ -795,9 +892,101 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     }
   }
 
+  void _startLassoOrTransformWithEvent(PointerDownEvent event) {
+    final LayerManager? manager = widget.layerManager;
+    if (manager != null) {
+      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      if (reason != null) {
+        widget.onDrawBlocked?.call(reason);
+        return;
+      }
+    }
+
+    _endViewportGesture();
+    _lassoPointerId = event.pointer;
+    final Offset scenePos = _transformController.toScene(event.localPosition);
+    final double viewScale = ViewportMath.extractScale(
+      _transformController.value,
+    ).clamp(0.25, 10.0);
+
+    if (_selectionController.hasSelection) {
+      final Rect bounds = _selectionController.originalBounds!;
+      final StrokeTransform currentTransform = _selectionController.transform;
+      final TransformHandleHit hit = LassoGeometry.hitTestTransformBox(
+        scenePoint: scenePos,
+        bounds: bounds,
+        transform: currentTransform,
+        handleRadius: 24.0 / viewScale,
+        rotateStemLength: LassoGeometry.defaultRotateStemLength / viewScale,
+      );
+
+      if (hit != TransformHandleHit.none) {
+        _activeTransformHandle = hit;
+        _transformStartScene = scenePos;
+        _transformStartValue = currentTransform;
+        final Offset pivot = currentTransform.transformedPivot;
+        _scaleStartDistance = math.max(8.0, (scenePos - pivot).distance);
+        _rotateStartAngle = math.atan2(
+          scenePos.dy - pivot.dy,
+          scenePos.dx - pivot.dx,
+        );
+        return;
+      }
+    }
+
+    _activeTransformHandle = TransformHandleHit.none;
+    _selectionController.beginLasso(scenePos);
+  }
+
   void _handlePointerMove(PointerMoveEvent event) {
     if (widget.eyedropperActive && event.pointer == _eyedropperPointerId) {
       _sampleEyedropperAt(event.localPosition);
+      return;
+    }
+
+    if (event.pointer == _lassoPointerId) {
+      final Offset scenePos = _transformController.toScene(event.localPosition);
+      if (_selectionController.isDrawingLasso) {
+        _selectionController.appendLassoPoint(scenePos);
+        return;
+      }
+
+      final StrokeTransform? initial = _transformStartValue;
+      final Offset? startScene = _transformStartScene;
+      if (initial == null || startScene == null) {
+        return;
+      }
+
+      if (_activeTransformHandle == TransformHandleHit.move) {
+        final Offset delta = scenePos - startScene;
+        _selectionController.updateTransform(
+          initial.copyWith(
+            translateX: initial.translateX + delta.dx,
+            translateY: initial.translateY + delta.dy,
+          ),
+        );
+      } else if (_activeTransformHandle.isScaleCorner) {
+        final Offset pivot = initial.transformedPivot;
+        final double startDist = _scaleStartDistance ?? 1.0;
+        final double curDist = math.max(4.0, (scenePos - pivot).distance);
+        final double ratio = curDist / startDist;
+        _selectionController.updateTransform(
+          initial.copyWith(scale: initial.scale * ratio),
+        );
+      } else if (_activeTransformHandle == TransformHandleHit.rotate) {
+        final Offset pivot = initial.transformedPivot;
+        final double startAngle = _rotateStartAngle ?? 0.0;
+        final double curAngle = math.atan2(
+          scenePos.dy - pivot.dy,
+          scenePos.dx - pivot.dx,
+        );
+        final double deltaAngle = ViewportMath.normalizeAngleDelta(
+          curAngle - startAngle,
+        );
+        _selectionController.updateTransform(
+          initial.copyWith(rotation: initial.rotation + deltaAngle),
+        );
+      }
       return;
     }
 
@@ -929,6 +1118,20 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       return;
     }
 
+    if (event.pointer == _lassoPointerId) {
+      if (_selectionController.isDrawingLasso) {
+        final String activeLayerId =
+            widget.layerManager?.activeLayerId ?? DrawingLayer.defaultLayerId;
+        _selectionController.finishLasso(
+          candidateStrokes: _controller.strokes,
+          layerId: activeLayerId,
+        );
+      }
+      _resetLassoPointer();
+      _activeTouchPointers.remove(event.pointer);
+      return;
+    }
+
     if (event.pointer == _activeDrawingPointerId) {
       _cancelQuickShapeTimer();
       final ActiveStrokeState? active = _controller.activeStrokeState;
@@ -1007,6 +1210,15 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   void _handlePointerCancel(PointerCancelEvent event) {
     if (event.pointer == _eyedropperPointerId) {
       _clearEyedropperState();
+      return;
+    }
+
+    if (event.pointer == _lassoPointerId) {
+      if (_selectionController.isDrawingLasso) {
+        _selectionController.clearSelection();
+      }
+      _resetLassoPointer();
+      _activeTouchPointers.remove(event.pointer);
       return;
     }
 
@@ -1091,6 +1303,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                           controller: _controller,
                           transformationController: _transformController,
                           layerManager: widget.layerManager,
+                          selectionController: _selectionController,
                           referenceImageCache: widget.referenceImageCache,
                           fillImageCache: _fillCache,
                           pictureCache: _pictureCache,
@@ -1129,6 +1342,24 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                   ),
                 ),
               ),
+
+            // Freehand lasso contour, live transformed selection preview,
+            // bounding box, corner scale handles, and top rotation handle
+            RepaintBoundary(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  isComplex: false,
+                  willChange: true,
+                  painter: LassoOverlayPainter(
+                    selectionController: _selectionController,
+                    transformationController: _transformController,
+                    layerManager: widget.layerManager,
+                    marchingAntsAnimation: _marchingAntsController,
+                    renderer: _strokeRenderer,
+                  ),
+                ),
+              ),
+            ),
 
             // Live eyedropper color-loupe preview while sampling
             if (_eyedropperLoupePosition != null &&

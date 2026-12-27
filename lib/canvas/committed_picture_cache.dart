@@ -133,6 +133,10 @@ class CommittedPictureCache {
           (Stroke s) => Object.hash(
             s.id,
             s.points.length,
+            s.points.isNotEmpty ? s.points.first.x : 0.0,
+            s.points.isNotEmpty ? s.points.first.y : 0.0,
+            s.points.isNotEmpty ? s.points.last.x : 0.0,
+            s.points.isNotEmpty ? s.points.last.y : 0.0,
             s.color.toARGB32(),
             s.baseWidth,
             s.brushType,

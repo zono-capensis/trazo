@@ -4,10 +4,11 @@ import 'package:flutter/foundation.dart' show ChangeNotifier, immutable;
 
 import '../models/fill_operation.dart';
 import '../models/stroke.dart';
+import '../models/stroke_batch_operation.dart';
 
 /// Descriptor returned by [DrawingHistory.undoOperation] and
-/// [DrawingHistory.redoOperation] so callers can broadcast either stroke or
-/// fill undo/redo events seamlessly.
+/// [DrawingHistory.redoOperation] so callers can broadcast stroke, fill, or
+/// selection-batch undo/redo events seamlessly.
 @immutable
 class HistoryOperationOutcome {
   /// Creates a [HistoryOperationOutcome].
@@ -15,31 +16,44 @@ class HistoryOperationOutcome {
     required this.id,
     required this.authorId,
     required this.isFill,
+    this.isBatch = false,
     this.stroke,
     this.fill,
+    this.batch,
   });
 
-  /// Operation identifier (`stroke.id` or `fill.id`).
+  /// Operation identifier (`stroke.id`, `fill.id`, or `batch.id`).
   final String id;
 
   /// Author owning this operation.
   final String authorId;
 
-  /// Whether this entry is a [FillOperation] (`false` for [Stroke]).
+  /// Whether this entry is a [FillOperation].
   final bool isFill;
 
-  /// Associated [Stroke], when [isFill] is `false`.
+  /// Whether this entry is a [StrokeBatchOperation] (transform/duplicate/delete).
+  final bool isBatch;
+
+  /// Associated [Stroke], when neither fill nor batch.
   final Stroke? stroke;
 
   /// Associated [FillOperation], when [isFill] is `true`.
   final FillOperation? fill;
+
+  /// Associated [StrokeBatchOperation], when [isBatch] is `true`.
+  final StrokeBatchOperation? batch;
 }
 
+enum _HistoryEntryKind { stroke, fill, batch }
+
 class _HistoryRef {
-  const _HistoryRef({required this.id, required this.isFill});
+  const _HistoryRef({required this.id, required this.kind});
 
   final String id;
-  final bool isFill;
+  final _HistoryEntryKind kind;
+
+  bool get isFill => kind == _HistoryEntryKind.fill;
+  bool get isBatch => kind == _HistoryEntryKind.batch;
 }
 
 /// Manages drawing history with per-`authorId` undo/redo stacks and
@@ -57,6 +71,10 @@ class DrawingHistory extends ChangeNotifier {
 
   final List<FillOperation> _fillTimeline = <FillOperation>[];
   final Set<String> _hiddenFillIds = <String>{};
+
+  final Map<String, StrokeBatchOperation> _batchOps =
+      <String, StrokeBatchOperation>{};
+  final Set<String> _undoneBatchIds = <String>{};
 
   final Map<String, List<_HistoryRef>> _undoStacks =
       <String, List<_HistoryRef>>{};
@@ -145,7 +163,7 @@ class DrawingHistory extends ChangeNotifier {
     _insertStrokeSorted(stroke);
     _undoStacks
         .putIfAbsent(stroke.authorId, () => <_HistoryRef>[])
-        .add(_HistoryRef(id: stroke.id, isFill: false));
+        .add(_HistoryRef(id: stroke.id, kind: _HistoryEntryKind.stroke));
     _invalidateAndNotify();
   }
 
@@ -166,7 +184,24 @@ class DrawingHistory extends ChangeNotifier {
     _insertFillSorted(fill);
     _undoStacks
         .putIfAbsent(fill.authorId, () => <_HistoryRef>[])
-        .add(_HistoryRef(id: fill.id, isFill: true));
+        .add(_HistoryRef(id: fill.id, kind: _HistoryEntryKind.fill));
+    _invalidateAndNotify();
+  }
+
+  /// Applies and records a lasso/transform [StrokeBatchOperation] (`transform`,
+  /// `duplicate`, or `delete`) in [op.authorId]'s undo stack so it can be
+  /// cleanly undone and redone without affecting other authors.
+  void recordStrokeBatch(StrokeBatchOperation op) {
+    if (_batchOps.containsKey(op.id)) {
+      return;
+    }
+    _pruneRedoBranch(op.authorId);
+    _batchOps[op.id] = op;
+    _undoneBatchIds.remove(op.id);
+    _applyBatchForward(op);
+    _undoStacks
+        .putIfAbsent(op.authorId, () => <_HistoryRef>[])
+        .add(_HistoryRef(id: op.id, kind: _HistoryEntryKind.batch));
     _invalidateAndNotify();
   }
 
@@ -191,10 +226,18 @@ class DrawingHistory extends ChangeNotifier {
     }
 
     final _HistoryRef ref = undoStack.removeLast();
-    if (ref.isFill) {
-      _hiddenFillIds.add(ref.id);
-    } else {
-      _hiddenStrokeIds.add(ref.id);
+    StrokeBatchOperation? batchOp;
+    switch (ref.kind) {
+      case _HistoryEntryKind.fill:
+        _hiddenFillIds.add(ref.id);
+      case _HistoryEntryKind.stroke:
+        _hiddenStrokeIds.add(ref.id);
+      case _HistoryEntryKind.batch:
+        batchOp = _batchOps[ref.id];
+        if (batchOp != null) {
+          _undoneBatchIds.add(ref.id);
+          _applyBatchBackward(batchOp);
+        }
     }
     _redoStacks.putIfAbsent(targetAuthor, () => <_HistoryRef>[]).add(ref);
     _invalidateAndNotify();
@@ -203,12 +246,16 @@ class DrawingHistory extends ChangeNotifier {
       id: ref.id,
       authorId: targetAuthor,
       isFill: ref.isFill,
-      stroke: ref.isFill ? null : _findStrokeById(ref.id),
+      isBatch: ref.isBatch,
+      stroke: ref.kind == _HistoryEntryKind.stroke
+          ? _findStrokeById(ref.id)
+          : null,
       fill: ref.isFill ? _findFillById(ref.id) : null,
+      batch: batchOp,
     );
   }
 
-  /// Redoes the most recently undone stroke or fill belonging to [authorId].
+  /// Redoes the most recently undone stroke, fill, or batch belonging to [authorId].
   HistoryOperationOutcome? redoOperation({String? authorId}) {
     final String targetAuthor = authorId ?? defaultAuthorId;
     final List<_HistoryRef>? redoStack = _redoStacks[targetAuthor];
@@ -217,10 +264,18 @@ class DrawingHistory extends ChangeNotifier {
     }
 
     final _HistoryRef ref = redoStack.removeLast();
-    if (ref.isFill) {
-      _hiddenFillIds.remove(ref.id);
-    } else {
-      _hiddenStrokeIds.remove(ref.id);
+    StrokeBatchOperation? batchOp;
+    switch (ref.kind) {
+      case _HistoryEntryKind.fill:
+        _hiddenFillIds.remove(ref.id);
+      case _HistoryEntryKind.stroke:
+        _hiddenStrokeIds.remove(ref.id);
+      case _HistoryEntryKind.batch:
+        batchOp = _batchOps[ref.id];
+        if (batchOp != null) {
+          _undoneBatchIds.remove(ref.id);
+          _applyBatchForward(batchOp);
+        }
     }
     _undoStacks.putIfAbsent(targetAuthor, () => <_HistoryRef>[]).add(ref);
     _invalidateAndNotify();
@@ -229,8 +284,12 @@ class DrawingHistory extends ChangeNotifier {
       id: ref.id,
       authorId: targetAuthor,
       isFill: ref.isFill,
-      stroke: ref.isFill ? null : _findStrokeById(ref.id),
+      isBatch: ref.isBatch,
+      stroke: ref.kind == _HistoryEntryKind.stroke
+          ? _findStrokeById(ref.id)
+          : null,
       fill: ref.isFill ? _findFillById(ref.id) : null,
+      batch: batchOp,
     );
   }
 
@@ -247,15 +306,19 @@ class DrawingHistory extends ChangeNotifier {
         return targetStroke;
       }
       _undoStacks[authorId]?.removeWhere(
-        (_HistoryRef r) => !r.isFill && r.id == strokeId,
+        (_HistoryRef r) =>
+            r.kind == _HistoryEntryKind.stroke && r.id == strokeId,
       );
       _hiddenStrokeIds.add(strokeId);
       final List<_HistoryRef> redoStack = _redoStacks.putIfAbsent(
         authorId,
         () => <_HistoryRef>[],
       );
-      if (!redoStack.any((_HistoryRef r) => !r.isFill && r.id == strokeId)) {
-        redoStack.add(_HistoryRef(id: strokeId, isFill: false));
+      if (!redoStack.any(
+        (_HistoryRef r) =>
+            r.kind == _HistoryEntryKind.stroke && r.id == strokeId,
+      )) {
+        redoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.stroke));
       }
       _invalidateAndNotify();
       return targetStroke;
@@ -275,7 +338,28 @@ class DrawingHistory extends ChangeNotifier {
         () => <_HistoryRef>[],
       );
       if (!redoStack.any((_HistoryRef r) => r.isFill && r.id == strokeId)) {
-        redoStack.add(_HistoryRef(id: strokeId, isFill: true));
+        redoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.fill));
+      }
+      _invalidateAndNotify();
+      return null;
+    }
+
+    final StrokeBatchOperation? targetBatch = _batchOps[strokeId];
+    if (targetBatch != null && targetBatch.authorId == authorId) {
+      if (_undoneBatchIds.contains(strokeId)) {
+        return null;
+      }
+      _undoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => r.isBatch && r.id == strokeId,
+      );
+      _undoneBatchIds.add(strokeId);
+      _applyBatchBackward(targetBatch);
+      final List<_HistoryRef> redoStack = _redoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!redoStack.any((_HistoryRef r) => r.isBatch && r.id == strokeId)) {
+        redoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.batch));
       }
       _invalidateAndNotify();
     }
@@ -294,15 +378,19 @@ class DrawingHistory extends ChangeNotifier {
         return targetStroke;
       }
       _redoStacks[authorId]?.removeWhere(
-        (_HistoryRef r) => !r.isFill && r.id == strokeId,
+        (_HistoryRef r) =>
+            r.kind == _HistoryEntryKind.stroke && r.id == strokeId,
       );
       _hiddenStrokeIds.remove(strokeId);
       final List<_HistoryRef> undoStack = _undoStacks.putIfAbsent(
         authorId,
         () => <_HistoryRef>[],
       );
-      if (!undoStack.any((_HistoryRef r) => !r.isFill && r.id == strokeId)) {
-        undoStack.add(_HistoryRef(id: strokeId, isFill: false));
+      if (!undoStack.any(
+        (_HistoryRef r) =>
+            r.kind == _HistoryEntryKind.stroke && r.id == strokeId,
+      )) {
+        undoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.stroke));
       }
       _invalidateAndNotify();
       return targetStroke;
@@ -322,7 +410,28 @@ class DrawingHistory extends ChangeNotifier {
         () => <_HistoryRef>[],
       );
       if (!undoStack.any((_HistoryRef r) => r.isFill && r.id == strokeId)) {
-        undoStack.add(_HistoryRef(id: strokeId, isFill: true));
+        undoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.fill));
+      }
+      _invalidateAndNotify();
+      return null;
+    }
+
+    final StrokeBatchOperation? targetBatch = _batchOps[strokeId];
+    if (targetBatch != null && targetBatch.authorId == authorId) {
+      if (!_undoneBatchIds.contains(strokeId)) {
+        return null;
+      }
+      _redoStacks[authorId]?.removeWhere(
+        (_HistoryRef r) => r.isBatch && r.id == strokeId,
+      );
+      _undoneBatchIds.remove(strokeId);
+      _applyBatchForward(targetBatch);
+      final List<_HistoryRef> undoStack = _undoStacks.putIfAbsent(
+        authorId,
+        () => <_HistoryRef>[],
+      );
+      if (!undoStack.any((_HistoryRef r) => r.isBatch && r.id == strokeId)) {
+        undoStack.add(_HistoryRef(id: strokeId, kind: _HistoryEntryKind.batch));
       }
       _invalidateAndNotify();
     }
@@ -447,6 +556,8 @@ class DrawingHistory extends ChangeNotifier {
     _hiddenStrokeIds.clear();
     _fillTimeline.clear();
     _hiddenFillIds.clear();
+    _batchOps.clear();
+    _undoneBatchIds.clear();
     _undoStacks.clear();
     _redoStacks.clear();
     _invalidateAndNotify();
@@ -459,6 +570,52 @@ class DrawingHistory extends ChangeNotifier {
   List<FillOperation> get fillTimeline =>
       UnmodifiableListView<FillOperation>(_fillTimeline);
 
+  void _applyBatchForward(StrokeBatchOperation op) {
+    switch (op.kind) {
+      case StrokeBatchKind.transform:
+        for (final Stroke after in op.afterStrokes) {
+          _upsertStroke(after);
+          _hiddenStrokeIds.remove(after.id);
+        }
+      case StrokeBatchKind.duplicate:
+        for (final Stroke copy in op.afterStrokes) {
+          _upsertStroke(copy);
+          _hiddenStrokeIds.remove(copy.id);
+        }
+      case StrokeBatchKind.delete:
+        for (final Stroke removed in op.beforeStrokes) {
+          _hiddenStrokeIds.add(removed.id);
+        }
+    }
+  }
+
+  void _applyBatchBackward(StrokeBatchOperation op) {
+    switch (op.kind) {
+      case StrokeBatchKind.transform:
+        for (final Stroke before in op.beforeStrokes) {
+          _upsertStroke(before);
+        }
+      case StrokeBatchKind.duplicate:
+        for (final Stroke copy in op.afterStrokes) {
+          _hiddenStrokeIds.add(copy.id);
+        }
+      case StrokeBatchKind.delete:
+        for (final Stroke restored in op.beforeStrokes) {
+          _upsertStroke(restored);
+          _hiddenStrokeIds.remove(restored.id);
+        }
+    }
+  }
+
+  void _upsertStroke(Stroke stroke) {
+    final int idx = _timeline.indexWhere((Stroke s) => s.id == stroke.id);
+    if (idx >= 0) {
+      _timeline[idx] = stroke;
+    } else {
+      _insertStrokeSorted(stroke);
+    }
+  }
+
   void _pruneRedoBranch(String authorId) {
     final List<_HistoryRef>? redoStack = _redoStacks[authorId];
     if (redoStack == null || redoStack.isEmpty) {
@@ -466,12 +623,23 @@ class DrawingHistory extends ChangeNotifier {
     }
     final Set<String> prunedStrokes = <String>{
       for (final _HistoryRef ref in redoStack)
-        if (!ref.isFill) ref.id,
+        if (ref.kind == _HistoryEntryKind.stroke) ref.id,
     };
     final Set<String> prunedFills = <String>{
       for (final _HistoryRef ref in redoStack)
-        if (ref.isFill) ref.id,
+        if (ref.kind == _HistoryEntryKind.fill) ref.id,
     };
+    for (final _HistoryRef ref in redoStack) {
+      if (ref.kind == _HistoryEntryKind.batch) {
+        final StrokeBatchOperation? op = _batchOps.remove(ref.id);
+        _undoneBatchIds.remove(ref.id);
+        if (op != null && op.kind == StrokeBatchKind.duplicate) {
+          for (final Stroke copy in op.afterStrokes) {
+            prunedStrokes.add(copy.id);
+          }
+        }
+      }
+    }
     if (prunedStrokes.isNotEmpty) {
       _timeline.removeWhere((Stroke item) => prunedStrokes.contains(item.id));
       _hiddenStrokeIds.removeAll(prunedStrokes);
@@ -555,7 +723,12 @@ class DrawingHistory extends ChangeNotifier {
         });
 
     for (final entry in combined) {
-      final _HistoryRef ref = _HistoryRef(id: entry.id, isFill: entry.isFill);
+      final _HistoryRef ref = _HistoryRef(
+        id: entry.id,
+        kind: entry.isFill
+            ? _HistoryEntryKind.fill
+            : _HistoryEntryKind.stroke,
+      );
       if (entry.hidden) {
         _redoStacks.putIfAbsent(entry.authorId, () => <_HistoryRef>[]).add(ref);
       } else {

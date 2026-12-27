@@ -27,11 +27,13 @@ class FloatingToolbar extends StatelessWidget {
     this.isSyncPanelOpen = false,
     this.isEyedropperActive = false,
     this.isFillToolActive = false,
+    this.isLassoToolActive = false,
     this.symmetryMode = SymmetryMode.off,
     this.syncSessionInfo = SyncSessionInfo.disconnected,
     this.axis = Axis.horizontal,
     required this.onBrushSelected,
     this.onToggleFillTool,
+    this.onToggleLassoTool,
     required this.onToggleColorPicker,
     this.onToggleEyedropper,
     required this.onToggleStrokeSettings,
@@ -99,6 +101,9 @@ class FloatingToolbar extends StatelessWidget {
   /// Whether the paint-bucket flood-fill tool is currently active.
   final bool isFillToolActive;
 
+  /// Whether the freehand lasso selection & transform tool is currently active.
+  final bool isLassoToolActive;
+
   /// Currently active symmetry mode (highlights the symmetry icon when active).
   final SymmetryMode symmetryMode;
 
@@ -114,6 +119,9 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when the paint-bucket fill button is tapped.
   final VoidCallback? onToggleFillTool;
+
+  /// Called when the freehand lasso selection button is tapped.
+  final VoidCallback? onToggleLassoTool;
 
   /// Called when the color swatch button is tapped.
   final VoidCallback onToggleColorPicker;
@@ -207,6 +215,7 @@ class FloatingToolbar extends StatelessWidget {
         tooltip: BrushType.pen.label,
         isSelected:
             !isFillToolActive &&
+            !isLassoToolActive &&
             !isEyedropperActive &&
             selectedBrush == BrushType.pen,
         onTap: () => onBrushSelected(BrushType.pen),
@@ -217,6 +226,7 @@ class FloatingToolbar extends StatelessWidget {
         tooltip: BrushType.pencil.label,
         isSelected:
             !isFillToolActive &&
+            !isLassoToolActive &&
             !isEyedropperActive &&
             selectedBrush == BrushType.pencil,
         onTap: () => onBrushSelected(BrushType.pencil),
@@ -227,6 +237,7 @@ class FloatingToolbar extends StatelessWidget {
         tooltip: BrushType.marker.label,
         isSelected:
             !isFillToolActive &&
+            !isLassoToolActive &&
             !isEyedropperActive &&
             selectedBrush == BrushType.marker,
         onTap: () => onBrushSelected(BrushType.marker),
@@ -237,6 +248,7 @@ class FloatingToolbar extends StatelessWidget {
         tooltip: BrushType.eraser.label,
         isSelected:
             !isFillToolActive &&
+            !isLassoToolActive &&
             !isEyedropperActive &&
             selectedBrush == BrushType.eraser,
         onTap: () => onBrushSelected(BrushType.eraser),
@@ -248,6 +260,14 @@ class FloatingToolbar extends StatelessWidget {
           tooltip: 'Bote de pintura',
           isSelected: isFillToolActive,
           onTap: onToggleFillTool!,
+        ),
+      if (onToggleLassoTool != null)
+        _BrushButton(
+          buttonKey: const Key('tool_lasso_button'),
+          icon: Icons.highlight_alt,
+          tooltip: 'Lazo / Seleccionar y transformar',
+          isSelected: isLassoToolActive,
+          onTap: onToggleLassoTool!,
         ),
 
       _ToolbarDivider(axis: axis),
@@ -465,8 +485,8 @@ class FloatingToolbar extends StatelessWidget {
       child: SingleChildScrollView(
         scrollDirection: axis,
         padding: EdgeInsets.symmetric(
-          horizontal: isVertical ? 6 : 8,
-          vertical: isVertical ? 8 : 6,
+          horizontal: isVertical ? 5 : 6,
+          vertical: isVertical ? 6 : 5,
         ),
         child: isVertical
             ? Column(mainAxisSize: MainAxisSize.min, children: items)
@@ -502,8 +522,8 @@ class _BrushButton extends StatelessWidget {
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
-          width: 31,
-          height: 31,
+          width: 28,
+          height: 28,
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
@@ -549,8 +569,8 @@ class _ToolbarActionButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(17),
         onTap: enabled ? onTap : null,
         child: SizedBox(
-          width: 31,
-          height: 31,
+          width: 28,
+          height: 28,
           child: Icon(
             icon,
             size: 18,
@@ -716,11 +736,11 @@ class _ToolbarDivider extends StatelessWidget {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final bool isVertical = axis == Axis.vertical;
     return Container(
-      width: isVertical ? 20 : 1,
-      height: isVertical ? 1 : 20,
+      width: isVertical ? 18 : 1,
+      height: isVertical ? 1 : 18,
       margin: EdgeInsets.symmetric(
-        horizontal: isVertical ? 0 : 4,
-        vertical: isVertical ? 4 : 0,
+        horizontal: isVertical ? 0 : 2.5,
+        vertical: isVertical ? 2.5 : 0,
       ),
       color: colors.outlineVariant.withValues(alpha: 0.7),
     );

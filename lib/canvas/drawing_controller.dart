@@ -7,6 +7,7 @@ import '../models/brush_type.dart';
 import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
 import '../models/stroke.dart';
+import '../models/stroke_batch_operation.dart';
 import '../models/stroke_point.dart';
 import '../state/drawing_history.dart';
 
@@ -305,6 +306,11 @@ class DrawingController {
   /// Records a committed [FillOperation] into [history].
   void addFill(FillOperation fill) {
     _history.recordFill(fill);
+  }
+
+  /// Applies and records a lasso/transform [StrokeBatchOperation] into [history].
+  void applyStrokeBatch(StrokeBatchOperation operation) {
+    _history.recordStrokeBatch(operation);
   }
 
   /// Undoes the most recent stroke or fill for [authorId].

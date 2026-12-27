@@ -72,6 +72,7 @@ class ToolController extends ChangeNotifier {
        _quickShapeEnabled = initialQuickShapeEnabled,
        _eyedropperActive = false,
        _fillToolActive = false,
+       _lassoToolActive = false,
        _fillTolerance = 0.18,
        _symmetryMode = SymmetryMode.off,
        _radialAxes = 6,
@@ -107,6 +108,7 @@ class ToolController extends ChangeNotifier {
   bool _quickShapeEnabled;
   bool _eyedropperActive;
   bool _fillToolActive;
+  bool _lassoToolActive;
   double _fillTolerance;
   SymmetryMode _symmetryMode;
   int _radialAxes;
@@ -138,6 +140,9 @@ class ToolController extends ChangeNotifier {
   /// Whether the flood-fill paint bucket tool is currently active.
   bool get fillToolActive => _fillToolActive;
 
+  /// Whether the freehand lasso selection & transform tool is currently active.
+  bool get lassoToolActive => _lassoToolActive;
+
   /// Color tolerance (`0.0..0.8`) used by the flood-fill paint bucket tool.
   double get fillTolerance => _fillTolerance;
 
@@ -150,14 +155,18 @@ class ToolController extends ChangeNotifier {
   /// Most recently used colors (most recent first, deduplicated).
   List<Color> get recentColors => UnmodifiableListView<Color>(_recentColors);
 
-  /// Switches the active brush tool (and exits eyedropper/fill mode if active).
+  /// Switches the active brush tool (and exits eyedropper/fill/lasso mode if active).
   void selectBrush(BrushType brush) {
-    if (_brushType == brush && !_eyedropperActive && !_fillToolActive) {
+    if (_brushType == brush &&
+        !_eyedropperActive &&
+        !_fillToolActive &&
+        !_lassoToolActive) {
       return;
     }
     _brushType = brush;
     _eyedropperActive = false;
     _fillToolActive = false;
+    _lassoToolActive = false;
     notifyListeners();
   }
 
@@ -216,6 +225,7 @@ class ToolController extends ChangeNotifier {
     _eyedropperActive = active;
     if (active) {
       _fillToolActive = false;
+      _lassoToolActive = false;
     }
     notifyListeners();
   }
@@ -233,6 +243,25 @@ class ToolController extends ChangeNotifier {
     _fillToolActive = active;
     if (active) {
       _eyedropperActive = false;
+      _lassoToolActive = false;
+    }
+    notifyListeners();
+  }
+
+  /// Toggles the freehand lasso selection & transform tool.
+  void toggleLassoTool() {
+    setLassoToolActive(!_lassoToolActive);
+  }
+
+  /// Enables or disables the freehand lasso selection & transform tool.
+  void setLassoToolActive(bool active) {
+    if (_lassoToolActive == active) {
+      return;
+    }
+    _lassoToolActive = active;
+    if (active) {
+      _eyedropperActive = false;
+      _fillToolActive = false;
     }
     notifyListeners();
   }

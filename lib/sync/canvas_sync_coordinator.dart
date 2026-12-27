@@ -7,6 +7,7 @@ import '../canvas/drawing_controller.dart';
 import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
 import '../models/stroke.dart';
+import '../models/stroke_batch_operation.dart';
 import '../models/stroke_point.dart';
 import '../state/layer_manager.dart';
 import 'offline_sync_queue.dart';
@@ -233,6 +234,24 @@ class CanvasSyncCoordinator extends ChangeNotifier {
   /// host screen can rasterize & cache its flood-fill texture off the UI thread.
   void Function(FillOperation fill)? onRemoteFillReceived;
 
+  /// Broadcasts a `stroke_batch` lasso transform/duplicate/delete operation
+  /// (or enqueues it offline).
+  void notifyLocalStrokeBatch(StrokeBatchOperation operation) {
+    final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.strokeBatch(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      operation: operation,
+    );
+    if (roomCode == null) {
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
+      return;
+    }
+    syncService.send(message);
+  }
+
   /// Broadcasts a `fill_operation` (or enqueues offline).
   void notifyLocalFill(FillOperation fill) {
     final String? roomCode = _activeRoomCode;
@@ -415,6 +434,12 @@ class CanvasSyncCoordinator extends ChangeNotifier {
             finalStroke: message.strokePayload,
             cancelled: message.isCancelledPayload,
           );
+        }
+
+      case SyncMessageType.strokeBatch:
+        final StrokeBatchOperation? batch = message.strokeBatchPayload;
+        if (batch != null) {
+          drawingController.history.recordStrokeBatch(batch);
         }
 
       case SyncMessageType.fillOperation:

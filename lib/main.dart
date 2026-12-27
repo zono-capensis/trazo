@@ -186,6 +186,8 @@ class _CanvasScreenState extends State<CanvasScreen> {
   final LayerManager _layerManager = LayerManager();
   final ReferenceImageCache _referenceImageCache = ReferenceImageCache();
   final FillImageCache _fillImageCache = FillImageCache();
+  final LassoSelectionController _selectionController =
+      LassoSelectionController();
   final ToolController _toolController = ToolController();
   final TransformationController _transformationController =
       TransformationController();
@@ -296,6 +298,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _applyLoadedDocument(CanvasDocument document) {
+    _selectionController.clearSelection();
     _autoSaveController.markClean();
     _currentDocumentId = document.id;
     _currentDocumentTitle = document.title;
@@ -331,6 +334,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     _layerManager.dispose();
     _referenceImageCache.dispose();
     _fillImageCache.dispose();
+    _selectionController.dispose();
     _toolController.dispose();
     _transformationController.dispose();
     super.dispose();
@@ -351,7 +355,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleBrushSelected(BrushType brush) {
+    _selectionController.clearSelection();
     if (!_toolController.fillToolActive &&
+        !_toolController.lassoToolActive &&
         !_toolController.eyedropperActive &&
         _toolController.brushType == brush) {
       setState(() {
@@ -366,12 +372,91 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleToggleFillTool() {
+    _selectionController.clearSelection();
     if (_toolController.fillToolActive) {
       _togglePopover(_ActivePopover.fillSettings);
       return;
     }
     _toolController.setFillToolActive(true);
     _closePopovers();
+  }
+
+  void _handleToggleLassoTool() {
+    _closePopovers();
+    if (_toolController.lassoToolActive) {
+      _selectionController.clearSelection();
+      _toolController.setLassoToolActive(false);
+    } else {
+      _toolController.setLassoToolActive(true);
+    }
+  }
+
+  void _handleConfirmSelection() {
+    if (!_selectionController.hasSelection) {
+      return;
+    }
+    if (!_selectionController.transform.isIdentity) {
+      final List<Stroke> transformed =
+          _selectionController.buildTransformedStrokes();
+      final StrokeBatchOperation op = StrokeBatchOperation(
+        id: StrokeBatchOperation.generateId(),
+        authorId: widget.localAuthorId,
+        kind: StrokeBatchKind.transform,
+        beforeStrokes: _selectionController.selectedStrokes,
+        afterStrokes: transformed,
+        transform: _selectionController.transform,
+        timestamp: DateTime.now().microsecondsSinceEpoch,
+      );
+      _drawingController.applyStrokeBatch(op);
+      _syncCoordinator.notifyLocalStrokeBatch(op);
+      _autoSaveController.scheduleSave();
+    }
+    _selectionController.clearSelection();
+  }
+
+  void _handleDuplicateSelection() {
+    if (!_selectionController.hasSelection) {
+      return;
+    }
+    final List<Stroke> duplicated = _selectionController.buildDuplicatedStrokes(
+      authorId: widget.localAuthorId,
+    );
+    if (duplicated.isEmpty) {
+      return;
+    }
+    final StrokeBatchOperation op = StrokeBatchOperation(
+      id: StrokeBatchOperation.generateId(),
+      authorId: widget.localAuthorId,
+      kind: StrokeBatchKind.duplicate,
+      afterStrokes: duplicated,
+      transform: _selectionController.transform,
+      timestamp: DateTime.now().microsecondsSinceEpoch,
+    );
+    _drawingController.applyStrokeBatch(op);
+    _syncCoordinator.notifyLocalStrokeBatch(op);
+    _autoSaveController.scheduleSave();
+    _selectionController.selectStrokes(duplicated);
+  }
+
+  void _handleDeleteSelection() {
+    if (!_selectionController.hasSelection) {
+      return;
+    }
+    final StrokeBatchOperation op = StrokeBatchOperation(
+      id: StrokeBatchOperation.generateId(),
+      authorId: widget.localAuthorId,
+      kind: StrokeBatchKind.delete,
+      beforeStrokes: _selectionController.selectedStrokes,
+      timestamp: DateTime.now().microsecondsSinceEpoch,
+    );
+    _drawingController.applyStrokeBatch(op);
+    _syncCoordinator.notifyLocalStrokeBatch(op);
+    _autoSaveController.scheduleSave();
+    _selectionController.clearSelection();
+  }
+
+  void _handleCancelSelection() {
+    _selectionController.clearSelection();
   }
 
   void _handleFillCompleted(FillOperation fill) {
@@ -395,6 +480,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleLocalUndo() {
+    _selectionController.clearSelection();
     final HistoryOperationOutcome? undone = _drawingController.undoOperation();
     if (undone != null) {
       _syncCoordinator.notifyLocalUndo(
@@ -406,6 +492,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   }
 
   void _handleLocalRedo() {
+    _selectionController.clearSelection();
     final HistoryOperationOutcome? redone = _drawingController.redoOperation();
     if (redone != null) {
       _syncCoordinator.notifyLocalRedo(
@@ -452,6 +539,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
   void _handleToggleEyedropper() {
     _closePopovers();
+    _selectionController.clearSelection();
     _toolController.toggleEyedropper();
   }
 
@@ -676,6 +764,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     );
 
     if (confirmed == true && mounted) {
+      _selectionController.clearSelection();
       _drawingController.clear();
       _syncCoordinator.broadcastFullState();
       _autoSaveController.scheduleSave();
@@ -800,6 +889,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         isSyncPanelOpen: _activePopover == _ActivePopover.syncSession,
         isEyedropperActive: _toolController.eyedropperActive,
         isFillToolActive: _toolController.fillToolActive,
+        isLassoToolActive: _toolController.lassoToolActive,
         symmetryMode: _toolController.symmetryMode,
         syncSessionInfo: _syncCoordinator.sessionInfo,
         axis: isVertical ? Axis.vertical : Axis.horizontal,
@@ -811,6 +901,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         onDragEnd: _handleToolbarDragEnd,
         onBrushSelected: _handleBrushSelected,
         onToggleFillTool: _handleToggleFillTool,
+        onToggleLassoTool: _handleToggleLassoTool,
         onToggleColorPicker: () => _togglePopover(_ActivePopover.colorPicker),
         onToggleEyedropper: _handleToggleEyedropper,
         onToggleStrokeSettings: () =>
@@ -955,6 +1046,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
           _toolController,
           _drawingHistory,
           _layerManager,
+          _selectionController,
           _syncCoordinator,
           _autoSaveController,
           _toolbarLayout,
@@ -967,6 +1059,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 controller: _drawingController,
                 transformationController: _transformationController,
                 layerManager: _layerManager,
+                selectionController: _selectionController,
                 referenceImageCache: _referenceImageCache,
                 fillImageCache: _fillImageCache,
                 authorId: widget.localAuthorId,
@@ -978,6 +1071,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 quickShapeEnabled: _toolController.quickShapeEnabled,
                 eyedropperActive: _toolController.eyedropperActive,
                 fillToolActive: _toolController.fillToolActive,
+                lassoToolActive: _toolController.lassoToolActive,
                 fillTolerance: _toolController.fillTolerance,
                 symmetryMode: _toolController.symmetryMode,
                 radialAxes: _toolController.radialAxes,
@@ -1135,6 +1229,28 @@ class _CanvasScreenState extends State<CanvasScreen> {
                   );
                 },
               ),
+
+              // Selection transform action bar (Confirmar, Duplicar, Eliminar, Cancelar)
+              if (_selectionController.hasSelection)
+                SafeArea(
+                  child: Align(
+                    alignment: _toolbarLayout.dockEdge == ToolbarDockEdge.bottom
+                        ? Alignment.topCenter
+                        : Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: SelectionActionBar(
+                        selectedCount:
+                            _selectionController.selectedStrokes.length,
+                        transform: _selectionController.transform,
+                        onConfirm: _handleConfirmSelection,
+                        onDuplicate: _handleDuplicateSelection,
+                        onDelete: _handleDeleteSelection,
+                        onCancel: _handleCancelSelection,
+                      ),
+                    ),
+                  ),
+                ),
 
               // Subtle visual notice (locked layer, QuickShape snap, or eyedropper pick)
               if (_blockedNoticeMessage != null)

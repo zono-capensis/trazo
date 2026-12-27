@@ -897,5 +897,105 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'selects strokes with lasso tool, drags to move, confirms into Undo/Redo, duplicates, and deletes',
+      (WidgetTester tester) async {
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        addTearDown(offlineQueue.dispose);
+
+        await tester.pumpWidget(
+          TrazoApp(
+            canvasRepository: repository,
+            offlineSyncQueue: offlineQueue,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        DrawingCanvas canvasWidget() =>
+            tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+        // 1. Draw a horizontal stroke near (200..260, 260) with stylus.
+        final TestGesture draw = await tester.startGesture(
+          const Offset(200, 260),
+          kind: PointerDeviceKind.stylus,
+        );
+        await draw.moveTo(const Offset(260, 260));
+        await draw.up();
+        await tester.pump();
+
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+        final double origX = canvasWidget().controller!.strokes.first.points.first.x;
+
+        // 2. Activate Lasso tool.
+        await tester.ensureVisible(find.byKey(const Key('tool_lasso_button')));
+        await tester.tap(find.byKey(const Key('tool_lasso_button')));
+        await tester.pump();
+
+        // 3. Draw a closed freehand lasso box around the stroke.
+        final TestGesture lasso = await tester.startGesture(
+          const Offset(160, 210),
+          kind: PointerDeviceKind.stylus,
+        );
+        await lasso.moveTo(const Offset(300, 210));
+        await lasso.moveTo(const Offset(300, 310));
+        await lasso.moveTo(const Offset(160, 310));
+        await lasso.moveTo(const Offset(160, 210));
+        await lasso.up();
+        await tester.pump(const Duration(milliseconds: 40));
+
+        expect(find.byType(SelectionActionBar), findsOneWidget);
+        expect(find.text('1 trazo'), findsOneWidget);
+
+        // 4. Drag inside bounding box by (+50, +30) to translate.
+        final TestGesture dragMove = await tester.startGesture(
+          const Offset(230, 260),
+          kind: PointerDeviceKind.stylus,
+        );
+        await dragMove.moveTo(const Offset(280, 290));
+        await dragMove.up();
+        await tester.pump(const Duration(milliseconds: 40));
+
+        // 5. Confirm transform -> stroke coordinates update & action bar closes.
+        await tester.tap(find.byKey(const Key('selection_confirm_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+
+        expect(find.byType(SelectionActionBar), findsNothing);
+        expect(
+          canvasWidget().controller!.strokes.first.points.first.x,
+          closeTo(origX + 50.0, 2.0),
+        );
+
+        // 6. Undo -> reverts stroke back to original X position!
+        await tester.ensureVisible(find.byKey(const Key('undo_button')));
+        await tester.tap(find.byKey(const Key('undo_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          canvasWidget().controller!.strokes.first.points.first.x,
+          closeTo(origX, 1.0),
+        );
+
+        // 7. Re-select stroke, duplicate it -> 2 strokes, then delete duplicate -> 1 stroke.
+        final TestGesture lasso2 = await tester.startGesture(
+          const Offset(160, 210),
+          kind: PointerDeviceKind.stylus,
+        );
+        await lasso2.moveTo(const Offset(300, 210));
+        await lasso2.moveTo(const Offset(300, 310));
+        await lasso2.moveTo(const Offset(160, 310));
+        await lasso2.up();
+        await tester.pump(const Duration(milliseconds: 40));
+
+        await tester.tap(find.byKey(const Key('selection_duplicate_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(canvasWidget().controller!.strokes, hasLength(2));
+
+        await tester.tap(find.byKey(const Key('selection_delete_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+        expect(find.byType(SelectionActionBar), findsNothing);
+      },
+    );
   });
 }

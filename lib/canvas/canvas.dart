@@ -3,6 +3,7 @@ export 'drawing_canvas.dart';
 export 'drawing_controller.dart';
 export 'fill_image_cache.dart';
 export 'flood_fill.dart';
+export 'lasso_selection.dart';
 export 'pressure_normalizer.dart';
 export 'quick_shape_detector.dart';
 export 'reference_image_cache.dart';

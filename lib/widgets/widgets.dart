@@ -3,6 +3,7 @@ export 'export_dialog.dart';
 export 'floating_toolbar.dart';
 export 'layers_panel.dart';
 export 'projects_gallery_dialog.dart';
+export 'selection_action_bar.dart';
 export 'stroke_settings_panel.dart';
 export 'symmetry_panel.dart';
 export 'sync_session_dialog.dart';

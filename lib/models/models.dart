@@ -5,5 +5,7 @@ export 'drawing_layer.dart';
 export 'fill_operation.dart';
 export 'layer_blend_mode.dart';
 export 'stroke.dart';
+export 'stroke_batch_operation.dart';
 export 'stroke_point.dart';
+export 'stroke_transform.dart';
 export 'symmetry_mode.dart';
