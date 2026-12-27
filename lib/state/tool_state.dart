@@ -12,8 +12,10 @@ class BrushPreset {
   const BrushPreset({
     required this.strokeWidth,
     required this.opacity,
+    this.stabilization = 0.0,
   }) : assert(strokeWidth > 0.0),
-       assert(opacity >= 0.05 && opacity <= 1.0);
+       assert(opacity >= 0.05 && opacity <= 1.0),
+       assert(stabilization >= 0.0 && stabilization <= 1.0);
 
   /// Base stroke width in logical pixels.
   final double strokeWidth;
@@ -21,11 +23,19 @@ class BrushPreset {
   /// Opacity in the range `[0.05, 1.0]`.
   final double opacity;
 
-  /// Returns a copy with updated width and/or opacity.
-  BrushPreset copyWith({double? strokeWidth, double? opacity}) {
+  /// StreamLine stroke stabilization in the range `[0.0, 1.0]`.
+  final double stabilization;
+
+  /// Returns a copy with updated width, opacity, and/or stabilization.
+  BrushPreset copyWith({
+    double? strokeWidth,
+    double? opacity,
+    double? stabilization,
+  }) {
     return BrushPreset(
       strokeWidth: strokeWidth ?? this.strokeWidth,
       opacity: opacity ?? this.opacity,
+      stabilization: stabilization ?? this.stabilization,
     );
   }
 
@@ -36,11 +46,12 @@ class BrushPreset {
     }
     return other is BrushPreset &&
         other.strokeWidth == strokeWidth &&
-        other.opacity == opacity;
+        other.opacity == opacity &&
+        other.stabilization == stabilization;
   }
 
   @override
-  int get hashCode => Object.hash(strokeWidth, opacity);
+  int get hashCode => Object.hash(strokeWidth, opacity, stabilization);
 }
 
 /// Manages the active drawing tool, per-brush stroke width and opacity,
@@ -51,11 +62,14 @@ class ToolController extends ChangeNotifier {
     BrushType initialBrush = BrushType.pen,
     Color initialColor = const Color(0xFF1A1A1A),
     bool initialStylusOnly = true,
+    bool initialQuickShapeEnabled = true,
     this.maxRecentColors = 8,
   }) : assert(maxRecentColors > 0),
        _brushType = initialBrush,
        _color = initialColor,
        _stylusOnly = initialStylusOnly,
+       _quickShapeEnabled = initialQuickShapeEnabled,
+       _eyedropperActive = false,
        _recentColors = <Color>[initialColor],
        _presets = <BrushType, BrushPreset>{
          BrushType.pen: const BrushPreset(strokeWidth: 3.5, opacity: 1.0),
@@ -85,6 +99,8 @@ class ToolController extends ChangeNotifier {
   BrushType _brushType;
   Color _color;
   bool _stylusOnly;
+  bool _quickShapeEnabled;
+  bool _eyedropperActive;
 
   /// Currently active brush tool.
   BrushType get brushType => _brushType;
@@ -98,18 +114,28 @@ class ToolController extends ChangeNotifier {
   /// Opacity of the currently active brush.
   double get opacity => _presets[_brushType]!.opacity;
 
+  /// StreamLine stroke stabilization (`0.0..1.0`) of the active brush.
+  double get stabilization => _presets[_brushType]!.stabilization;
+
   /// Whether palm-rejection stylus-only mode is enabled.
   bool get stylusOnly => _stylusOnly;
+
+  /// Whether QuickShape (hold-to-snap assisted shapes) is enabled.
+  bool get quickShapeEnabled => _quickShapeEnabled;
+
+  /// Whether the eyedropper color-sampling mode is currently active.
+  bool get eyedropperActive => _eyedropperActive;
 
   /// Most recently used colors (most recent first, deduplicated).
   List<Color> get recentColors => UnmodifiableListView<Color>(_recentColors);
 
-  /// Switches the active brush tool.
+  /// Switches the active brush tool (and exits eyedropper mode if active).
   void selectBrush(BrushType brush) {
-    if (_brushType == brush) {
+    if (_brushType == brush && !_eyedropperActive) {
       return;
     }
     _brushType = brush;
+    _eyedropperActive = false;
     notifyListeners();
   }
 
@@ -132,6 +158,40 @@ class ToolController extends ChangeNotifier {
       return;
     }
     _presets[_brushType] = current.copyWith(opacity: clamped);
+    notifyListeners();
+  }
+
+  /// Updates the StreamLine stabilization (`0.0..1.0`) for the active brush.
+  void setStabilization(double value) {
+    final double clamped = value.clamp(0.0, 1.0);
+    final BrushPreset current = _presets[_brushType]!;
+    if (current.stabilization == clamped) {
+      return;
+    }
+    _presets[_brushType] = current.copyWith(stabilization: clamped);
+    notifyListeners();
+  }
+
+  /// Enables or disables QuickShape assisted shape recognition.
+  void setQuickShapeEnabled(bool enabled) {
+    if (_quickShapeEnabled == enabled) {
+      return;
+    }
+    _quickShapeEnabled = enabled;
+    notifyListeners();
+  }
+
+  /// Toggles the canvas eyedropper sampling tool.
+  void toggleEyedropper() {
+    setEyedropperActive(!_eyedropperActive);
+  }
+
+  /// Enables or disables the canvas eyedropper sampling tool.
+  void setEyedropperActive(bool active) {
+    if (_eyedropperActive == active) {
+      return;
+    }
+    _eyedropperActive = active;
     notifyListeners();
   }
 

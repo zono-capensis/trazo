@@ -1,4 +1,7 @@
+import 'dart:async' show Timer;
 import 'dart:math' as math;
+import 'dart:typed_data' show ByteData, Uint8List;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart'
     show
@@ -12,6 +15,8 @@ import 'package:flutter/gestures.dart'
         PointerSignalEvent,
         PointerUpEvent,
         kPrimaryButton;
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter/widgets.dart';
 
 import '../models/brush_type.dart';
@@ -22,21 +27,25 @@ import '../state/layer_manager.dart';
 import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
+import 'quick_shape_detector.dart';
 import 'reference_image_cache.dart';
 import 'stroke_painter.dart';
+import 'stroke_stabilizer.dart';
+import 'viewport_math.dart';
 
 /// Full-featured local drawing canvas optimized for Android tablets with
 /// active styluses (Samsung S Pen and Lenovo Pen).
 ///
-/// Input behavior:
-/// - Captures [PointerDeviceKind.stylus] for ink and
-///   [PointerDeviceKind.invertedStylus] for automatic erasing.
-/// - Implements strict palm rejection when [stylusOnly] is `true`: single-finger
-///   or palm touches never draw or pan.
-/// - Supports smooth two-finger pinch-zoom and pan without smudging the canvas
-///   (and without colliding with active stylus strokes).
-/// - Uses dual [RepaintBoundary] layers so committed strokes stay cached while
-///   the active stroke renders at full display refresh rate.
+/// Supports:
+/// - `PointerDeviceKind.stylus` ink and `invertedStylus` automatic erasing.
+/// - Strict palm rejection when [stylusOnly] is `true`.
+/// - Real-time StreamLine stabilization ([stabilization] `0.0..1.0`).
+/// - QuickShape hold-to-snap geometric recognition (line, circle/oval,
+///   rectangle, triangle) when [quickShapeEnabled] is `true`.
+/// - On-demand pixel eyedropper sampling when [eyedropperActive] is `true`
+///   (immediately disposing the captured [ui.Image]).
+/// - Simultaneous two-finger pan, zoom, and free 360° rotation without
+///   interfering with stylus drawing or 2-finger undo / 3-finger redo taps.
 class DrawingCanvas extends StatefulWidget {
   /// Creates a [DrawingCanvas].
   const DrawingCanvas({
@@ -52,6 +61,10 @@ class DrawingCanvas extends StatefulWidget {
     this.strokeColor = const Color(0xFF1A1A1A),
     this.baseWidth = 3.5,
     this.opacity = 1.0,
+    this.stabilization = 0.0,
+    this.quickShapeEnabled = true,
+    this.quickShapeHoldDuration = const Duration(milliseconds: 450),
+    this.eyedropperActive = false,
     this.backgroundColor = const Color(0xFFFAFAFA),
     this.minScale = 0.5,
     this.maxScale = 5.0,
@@ -59,19 +72,22 @@ class DrawingCanvas extends StatefulWidget {
     this.onStrokePointAppended,
     this.onStrokeCompleted,
     this.onStrokeCancelled,
+    this.onQuickShapeSnapped,
+    this.onColorPicked,
     this.onCursorMoved,
     this.onDrawBlocked,
     this.onTwoFingerTapUndo,
     this.onThreeFingerTapRedo,
   }) : assert(baseWidth > 0.0),
        assert(opacity >= 0.0 && opacity <= 1.0),
+       assert(stabilization >= 0.0 && stabilization <= 1.0),
        assert(minScale > 0.0),
        assert(maxScale >= minScale);
 
   /// Optional external controller managing committed and active strokes.
   final DrawingController? controller;
 
-  /// Optional external viewport transform controller for zoom and pan.
+  /// Optional external viewport transform controller for zoom, pan, and rotation.
   final TransformationController? transformationController;
 
   /// Optional layer manager governing z-order, visibility, lock, opacity, and
@@ -85,7 +101,6 @@ class DrawingCanvas extends StatefulWidget {
   final PressureNormalizer pressureNormalizer;
 
   /// When `true`, only stylus / inverted stylus input can draw (palm rejection).
-  /// When `false`, single-finger touch and mouse can also draw for testing.
   final bool stylusOnly;
 
   /// Author identifier attached to every newly created [Stroke].
@@ -103,6 +118,20 @@ class DrawingCanvas extends StatefulWidget {
 
   /// Opacity applied to newly created strokes in `[0.0, 1.0]`.
   final double opacity;
+
+  /// Real-time StreamLine stabilization strength (`0.0` = off, `1.0` = max).
+  final double stabilization;
+
+  /// Whether holding the stylus still at the end of a stroke snaps recognized
+  /// shapes via [QuickShapeDetector].
+  final bool quickShapeEnabled;
+
+  /// Stillness duration before QuickShape triggers (default 450 ms).
+  final Duration quickShapeHoldDuration;
+
+  /// When `true`, pointer taps/drags sample exact visible canvas pixel colors
+  /// instead of drawing strokes.
+  final bool eyedropperActive;
 
   /// Solid background color rendered beneath the stroke layers.
   final Color backgroundColor;
@@ -126,13 +155,16 @@ class DrawingCanvas extends StatefulWidget {
   /// Optional callback invoked when an in-progress stroke is cancelled.
   final ValueChanged<String>? onStrokeCancelled;
 
-  /// Optional callback reporting local stylus/pointer position in scene space
-  /// along with whether the pointer is currently drawing (for remote cursor
-  /// presence).
+  /// Optional callback fired when QuickShape snaps the active stroke.
+  final ValueChanged<QuickShapeType>? onQuickShapeSnapped;
+
+  /// Optional callback invoked when the eyedropper finishes sampling a color.
+  final ValueChanged<Color>? onColorPicked;
+
+  /// Optional callback reporting local stylus/pointer position in scene space.
   final void Function(Offset scenePosition, bool isDrawing)? onCursorMoved;
 
-  /// Optional callback invoked when the user attempts to draw or erase on a
-  /// hidden, locked, or template layer.
+  /// Optional callback invoked when drawing on a hidden/locked/template layer.
   final ValueChanged<LayerDrawBlockReason>? onDrawBlocked;
 
   /// Optional callback triggered on a quick two-finger tap (undo gesture).
@@ -149,44 +181,52 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   static const double _minScenePointDistanceSquared = 0.25; // 0.5 logical px
   static const double _multiTapSlopPixels = 18.0;
   static const Duration _multiTapMaxDuration = Duration(milliseconds: 300);
+  static const double _quickShapeHoldSlopPixels = 8.0;
+  static const double _rotationActivationRadians = 0.07; // ~4° deadzone
+
+  final GlobalKey _captureBoundaryKey = GlobalKey();
+  final CommittedPictureCache _pictureCache = CommittedPictureCache();
 
   DrawingController? _ownedController;
   TransformationController? _ownedTransformController;
-  final CommittedPictureCache _pictureCache = CommittedPictureCache();
 
   DrawingController get _controller => widget.controller ?? _ownedController!;
   TransformationController get _transformController =>
       widget.transformationController ?? _ownedTransformController!;
 
-  /// Currently active drawing pointer ID, if a stroke is being recorded.
   int? _activeDrawingPointerId;
-
-  /// Device kind of [_activeDrawingPointerId].
   PointerDeviceKind? _activeDrawingPointerKind;
-
-  /// Last normalized pressure recorded for smoothing consecutive stylus samples.
   double? _lastNormalizedPressure;
 
-  /// Active finger/palm (`PointerDeviceKind.touch`) contacts tracked in
-  /// viewport coordinates for two-finger zoom & pan and multi-finger taps.
-  final Map<int, Offset> _activeTouchPointers = <int, Offset>{};
+  late StrokeStabilizer _stabilizer;
+  late StrokeRenderer _strokeRenderer;
 
-  /// Multi-finger tap recognition state (2-finger undo / 3-finger redo).
+  // QuickShape hold-to-snap state
+  Timer? _quickShapeTimer;
+  Offset? _quickShapeHoldAnchor;
+  bool _quickShapeSnapped = false;
+
+  // Eyedropper sampling state (single capture -> immediate ui.Image.dispose)
+  int? _eyedropperPointerId;
+  Uint8List? _eyedropperRgbaBuffer;
+  int _eyedropperBufferWidth = 0;
+  int _eyedropperBufferHeight = 0;
+  Offset? _eyedropperLoupePosition;
+  Color? _eyedropperSampledColor;
+
+  // Multi-touch viewport gesture (pan + zoom + free rotation) & tap tracking
+  final Map<int, Offset> _activeTouchPointers = <int, Offset>{};
+  List<int>? _viewportGesturePointerIds;
+  Offset? _previousFocalPoint;
+  double? _previousSpan;
+  double? _previousAngle;
+  double _accumulatedRotation = 0.0;
+  bool _rotationEngaged = false;
+
   final Map<int, Offset> _tapInitialPositions = <int, Offset>{};
   DateTime? _tapSessionStart;
   int _maxSimultaneousTouches = 0;
   bool _tapDisqualified = false;
-
-  /// The two pointer IDs currently driving a two-finger viewport gesture.
-  List<int>? _viewportGesturePointerIds;
-
-  /// Previous midpoint between the two viewport gesture fingers.
-  Offset? _previousFocalPoint;
-
-  /// Previous Euclidean distance between the two viewport gesture fingers.
-  double? _previousSpan;
-
-  late StrokeRenderer _strokeRenderer;
 
   @override
   void initState() {
@@ -197,6 +237,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     if (widget.transformationController == null) {
       _ownedTransformController = TransformationController();
     }
+    _stabilizer = StrokeStabilizer(stabilization: widget.stabilization);
     _strokeRenderer = StrokeRenderer(
       pressureNormalizer: widget.pressureNormalizer,
     );
@@ -234,8 +275,14 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       );
     }
 
-    // If stylus-only mode is turned on while a non-stylus stroke is in flight,
-    // immediately cancel it so touch/mouse cannot leave marks.
+    if (oldWidget.stabilization != widget.stabilization) {
+      _stabilizer.stabilization = widget.stabilization;
+    }
+
+    if (oldWidget.eyedropperActive && !widget.eyedropperActive) {
+      _clearEyedropperState();
+    }
+
     if (!oldWidget.stylusOnly &&
         widget.stylusOnly &&
         _activeDrawingPointerKind != null &&
@@ -247,10 +294,39 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
 
   @override
   void dispose() {
+    _cancelQuickShapeTimer();
     _pictureCache.dispose();
     _ownedController?.dispose();
     _ownedTransformController?.dispose();
     super.dispose();
+  }
+
+  void _cancelQuickShapeTimer() {
+    _quickShapeTimer?.cancel();
+    _quickShapeTimer = null;
+    _quickShapeHoldAnchor = null;
+  }
+
+  void _resetDrawingPointer() {
+    _cancelQuickShapeTimer();
+    _activeDrawingPointerId = null;
+    _activeDrawingPointerKind = null;
+    _lastNormalizedPressure = null;
+    _quickShapeSnapped = false;
+    _stabilizer.reset();
+  }
+
+  void _clearEyedropperState() {
+    final bool hadOverlay = _eyedropperLoupePosition != null;
+    _eyedropperPointerId = null;
+    _eyedropperRgbaBuffer = null;
+    _eyedropperBufferWidth = 0;
+    _eyedropperBufferHeight = 0;
+    _eyedropperLoupePosition = null;
+    _eyedropperSampledColor = null;
+    if (hadOverlay && mounted) {
+      setState(() {});
+    }
   }
 
   void _resetMultiTapSession() {
@@ -260,16 +336,13 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     _tapDisqualified = false;
   }
 
-  void _resetDrawingPointer() {
-    _activeDrawingPointerId = null;
-    _activeDrawingPointerKind = null;
-    _lastNormalizedPressure = null;
-  }
-
   void _endViewportGesture() {
     _viewportGesturePointerIds = null;
     _previousFocalPoint = null;
     _previousSpan = null;
+    _previousAngle = null;
+    _accumulatedRotation = 0.0;
+    _rotationEngaged = false;
   }
 
   void _beginViewportGestureIfReady() {
@@ -282,6 +355,9 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     _viewportGesturePointerIds = ids;
     _previousFocalPoint = Offset((p0.dx + p1.dx) * 0.5, (p0.dy + p1.dy) * 0.5);
     _previousSpan = (p1 - p0).distance;
+    _previousAngle = math.atan2(p1.dy - p0.dy, p1.dx - p0.dx);
+    _accumulatedRotation = 0.0;
+    _rotationEngaged = false;
   }
 
   bool _canPointerKindDraw(PointerDownEvent event) {
@@ -302,10 +378,10 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     return false;
   }
 
-  StrokePoint _createStrokePoint(PointerEvent event) {
-    final Offset scenePosition = _transformController.toScene(
-      event.localPosition,
-    );
+  StrokePoint _createStrokePoint(
+    PointerEvent event, {
+    required Offset scenePosition,
+  }) {
     final double normalizedPressure = widget.pressureNormalizer
         .normalizeFromEvent(
           event,
@@ -323,6 +399,107 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     );
   }
 
+  void _scheduleQuickShapeCheck(Offset localPosition) {
+    if (!widget.quickShapeEnabled || _quickShapeSnapped) {
+      return;
+    }
+    final ActiveStrokeState? active = _controller.activeStrokeState;
+    if (active == null || active.isEraser) {
+      return;
+    }
+    _quickShapeHoldAnchor = localPosition;
+    _quickShapeTimer?.cancel();
+    _quickShapeTimer = Timer(
+      widget.quickShapeHoldDuration,
+      _evaluateQuickShape,
+    );
+  }
+
+  void _evaluateQuickShape() {
+    _quickShapeTimer = null;
+    if (!mounted || _quickShapeSnapped || _activeDrawingPointerId == null) {
+      return;
+    }
+    final ActiveStrokeState? active = _controller.activeStrokeState;
+    if (active == null || active.isEraser) {
+      return;
+    }
+
+    final QuickShapeResult? detected = QuickShapeDetector.detect(active.points);
+    if (detected == null) {
+      return;
+    }
+
+    _quickShapeSnapped = true;
+    _controller.replaceActiveStrokePoints(detected.points);
+    HapticFeedback.selectionClick();
+    widget.onQuickShapeSnapped?.call(detected.type);
+  }
+
+  Future<void> _beginEyedropperSampling(PointerDownEvent event) async {
+    _eyedropperPointerId = event.pointer;
+    _eyedropperLoupePosition = event.localPosition;
+    _eyedropperSampledColor = widget.backgroundColor;
+    if (mounted) {
+      setState(() {});
+    }
+
+    final RenderRepaintBoundary? boundary =
+        _captureBoundaryKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
+    if (boundary == null || !boundary.hasSize) {
+      return;
+    }
+
+    ui.Image? snapshot;
+    try {
+      snapshot = await boundary.toImage(pixelRatio: 1.0);
+      final ByteData? byteData = await snapshot.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      if (byteData == null || !mounted || _eyedropperPointerId != event.pointer) {
+        return;
+      }
+      _eyedropperRgbaBuffer = byteData.buffer.asUint8List();
+      _eyedropperBufferWidth = snapshot.width;
+      _eyedropperBufferHeight = snapshot.height;
+      _sampleEyedropperAt(_eyedropperLoupePosition ?? event.localPosition);
+    } catch (_) {
+      // Fall back safely to background color if boundary capture is unavailable.
+    } finally {
+      snapshot?.dispose();
+    }
+  }
+
+  void _sampleEyedropperAt(Offset localPosition) {
+    final Uint8List? buffer = _eyedropperRgbaBuffer;
+    Color sampled = widget.backgroundColor;
+    if (buffer != null &&
+        _eyedropperBufferWidth > 0 &&
+        _eyedropperBufferHeight > 0) {
+      final int px = localPosition.dx.round().clamp(
+        0,
+        _eyedropperBufferWidth - 1,
+      );
+      final int py = localPosition.dy.round().clamp(
+        0,
+        _eyedropperBufferHeight - 1,
+      );
+      final int offset = ((py * _eyedropperBufferWidth) + px) * 4;
+      if (offset + 3 < buffer.length) {
+        final int r = buffer[offset];
+        final int g = buffer[offset + 1];
+        final int b = buffer[offset + 2];
+        sampled = Color.fromARGB(255, r, g, b);
+      }
+    }
+
+    setState(() {
+      _eyedropperLoupePosition = localPosition;
+      _eyedropperSampledColor = sampled;
+    });
+  }
+
   void _startDrawingWithEvent(PointerDownEvent event) {
     final LayerManager? manager = widget.layerManager;
     if (manager != null) {
@@ -334,9 +511,11 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     }
 
     _endViewportGesture();
+    _cancelQuickShapeTimer();
     _activeDrawingPointerId = event.pointer;
     _activeDrawingPointerKind = event.kind;
     _lastNormalizedPressure = null;
+    _quickShapeSnapped = false;
 
     final bool isInvertedEraser =
         event.kind == PointerDeviceKind.invertedStylus;
@@ -344,7 +523,16 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         ? BrushType.eraser
         : widget.brushType;
     final bool isEraser = activeBrush == BrushType.eraser;
-    final StrokePoint initialPoint = _createStrokePoint(event);
+
+    final Offset rawScenePos = _transformController.toScene(
+      event.localPosition,
+    );
+    final Offset initialScenePos = _stabilizer.start(rawScenePos);
+    final StrokePoint initialPoint = _createStrokePoint(
+      event,
+      scenePosition: initialScenePos,
+    );
+
     _controller.startStroke(
       authorId: widget.authorId,
       layerId: manager?.activeLayerId ?? DrawingLayer.defaultLayerId,
@@ -361,16 +549,25 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       widget.onStrokeStarted?.call(started);
     }
     widget.onCursorMoved?.call(initialPoint.offset, true);
+
+    if (!isEraser) {
+      _scheduleQuickShapeCheck(event.localPosition);
+    }
   }
 
   void _handlePointerDown(PointerDownEvent event) {
+    // Eyedropper mode intercepts any pointer cleanly to sample pixel color.
+    if (widget.eyedropperActive) {
+      if (_eyedropperPointerId == null) {
+        _beginEyedropperSampling(event);
+      }
+      return;
+    }
+
     final bool isStylus = PressureNormalizer.isStylusKind(event.kind);
 
     if (isStylus) {
-      // Stylus activity always disqualifies any touch multi-tap gesture.
       _tapDisqualified = true;
-      // Stylus always has top priority: if a non-stylus stroke was somehow
-      // active, discard it; otherwise start a stylus stroke immediately.
       if (_activeDrawingPointerId != null &&
           _activeDrawingPointerKind != null &&
           !PressureNormalizer.isStylusKind(_activeDrawingPointerKind!)) {
@@ -390,7 +587,6 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     if (event.kind == PointerDeviceKind.touch) {
       _activeTouchPointers[event.pointer] = event.localPosition;
 
-      // Track multi-finger tap candidate (2-finger undo / 3-finger redo).
       if (_activeDrawingPointerId != null &&
           _activeDrawingPointerKind != PointerDeviceKind.touch) {
         _tapDisqualified = true;
@@ -413,7 +609,6 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         }
       }
 
-      // Strict palm rejection: when stylusOnly is enabled, touches NEVER draw.
       if (widget.stylusOnly) {
         if (_activeTouchPointers.length == 2 &&
             _activeDrawingPointerId == null) {
@@ -422,8 +617,6 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         return;
       }
 
-      // Non-stylus-only mode: 1 finger draws, 2+ fingers cancel any tentative
-      // touch stroke and smoothly zoom/pan or recognize multi-finger tap.
       if (_activeTouchPointers.length == 1 && _activeDrawingPointerId == null) {
         _startDrawingWithEvent(event);
       } else if (_activeTouchPointers.length >= 2) {
@@ -442,27 +635,51 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       return;
     }
 
-    // Mouse / trackpad fallback when stylusOnly is disabled.
     if (_activeDrawingPointerId == null && _canPointerKindDraw(event)) {
       _startDrawingWithEvent(event);
     }
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
+    if (widget.eyedropperActive && event.pointer == _eyedropperPointerId) {
+      _sampleEyedropperAt(event.localPosition);
+      return;
+    }
+
     if (event.pointer == _activeDrawingPointerId) {
       final ActiveStrokeState? active = _controller.activeStrokeState;
       if (active == null) {
         return;
       }
-      final Offset nextScenePos = _transformController.toScene(
+
+      // After QuickShape snaps a clean geometric shape, ignore minor stylus
+      // tremors until lift-off so the snapped shape stays crisp.
+      if (_quickShapeSnapped) {
+        return;
+      }
+
+      // Reset QuickShape hold timer whenever the stylus moves past slop.
+      final Offset? holdAnchor = _quickShapeHoldAnchor;
+      if (holdAnchor == null ||
+          (event.localPosition - holdAnchor).distance >
+              _quickShapeHoldSlopPixels) {
+        _scheduleQuickShapeCheck(event.localPosition);
+      }
+
+      final Offset rawScenePos = _transformController.toScene(
         event.localPosition,
       );
+      final Offset stabilizedScenePos = _stabilizer.filter(rawScenePos);
       final Offset prevScenePos = active.lastPoint.offset;
-      if ((nextScenePos - prevScenePos).distanceSquared <
+      if ((stabilizedScenePos - prevScenePos).distanceSquared <
           _minScenePointDistanceSquared) {
         return;
       }
-      final StrokePoint nextPoint = _createStrokePoint(event);
+
+      final StrokePoint nextPoint = _createStrokePoint(
+        event,
+        scenePosition: stabilizedScenePos,
+      );
       _controller.appendPoint(nextPoint);
       widget.onStrokePointAppended?.call(active.id, nextPoint);
       widget.onCursorMoved?.call(nextPoint.offset, true);
@@ -473,14 +690,12 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         _activeTouchPointers.containsKey(event.pointer)) {
       _activeTouchPointers[event.pointer] = event.localPosition;
 
-      // Disqualify multi-finger tap if any finger moves beyond slop (pan/zoom).
       final Offset? initialPos = _tapInitialPositions[event.pointer];
       if (initialPos != null &&
           (event.localPosition - initialPos).distance > _multiTapSlopPixels) {
         _tapDisqualified = true;
       }
 
-      // Never pan/zoom while a stylus stroke is actively drawing (palm resting).
       if (_activeDrawingPointerId != null) {
         return;
       }
@@ -502,37 +717,77 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         return;
       }
 
-      final Offset newFocal = Offset((p0.dx + p1.dx) * 0.5, (p0.dy + p1.dy) * 0.5);
+      final Offset newFocal = Offset(
+        (p0.dx + p1.dx) * 0.5,
+        (p0.dy + p1.dy) * 0.5,
+      );
       final double newSpan = (p1 - p0).distance;
+      final double newAngle = math.atan2(p1.dy - p0.dy, p1.dx - p0.dx);
+
       final Offset? prevFocal = _previousFocalPoint;
       final double? prevSpan = _previousSpan;
+      final double? prevAngle = _previousAngle;
 
-      if (prevFocal != null && prevSpan != null) {
+      if (prevFocal != null && prevSpan != null && prevAngle != null) {
         final double rawScaleFactor = (prevSpan > 1.0 && newSpan > 1.0)
             ? (newSpan / prevSpan)
             : 1.0;
-        _applyViewportDelta(
+
+        double appliedRotation = 0.0;
+        if (prevSpan > 20.0 && newSpan > 20.0) {
+          final double rawAngleDelta = ViewportMath.normalizeAngleDelta(
+            newAngle - prevAngle,
+          );
+          if (_rotationEngaged) {
+            appliedRotation = rawAngleDelta;
+          } else {
+            _accumulatedRotation += rawAngleDelta;
+            if (_accumulatedRotation.abs() >= _rotationActivationRadians) {
+              _rotationEngaged = true;
+              appliedRotation = rawAngleDelta;
+            }
+          }
+        }
+
+        _transformController.value = ViewportMath.composeTransform(
+          currentMatrix: _transformController.value,
           previousFocal: prevFocal,
           currentFocal: newFocal,
           scaleFactor: rawScaleFactor,
+          rotationDeltaRadians: appliedRotation,
+          minScale: widget.minScale,
+          maxScale: widget.maxScale,
         );
       }
 
       _previousFocalPoint = newFocal;
       _previousSpan = newSpan;
+      _previousAngle = newAngle;
     }
   }
 
   void _handlePointerUp(PointerUpEvent event) {
+    if (widget.eyedropperActive && event.pointer == _eyedropperPointerId) {
+      final Color picked = _eyedropperSampledColor ?? widget.backgroundColor;
+      _clearEyedropperState();
+      widget.onColorPicked?.call(picked);
+      return;
+    }
+
     if (event.pointer == _activeDrawingPointerId) {
+      _cancelQuickShapeTimer();
       final ActiveStrokeState? active = _controller.activeStrokeState;
-      if (active != null) {
-        final Offset endScenePos = _transformController.toScene(
+      if (active != null && !_quickShapeSnapped) {
+        final Offset rawEndPos = _transformController.toScene(
           event.localPosition,
         );
+        final Offset endScenePos = _stabilizer.filter(rawEndPos);
         if ((endScenePos - active.lastPoint.offset).distanceSquared >=
             _minScenePointDistanceSquared) {
-          final StrokePoint endPoint = _createStrokePoint(event);
+          final StrokePoint endPoint = _createStrokePoint(
+            event,
+            scenePosition: endScenePos,
+          );
           _controller.appendPoint(endPoint);
           widget.onStrokePointAppended?.call(active.id, endPoint);
         }
@@ -554,7 +809,6 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         _beginViewportGestureIfReady();
       }
 
-      // Evaluate 2-finger tap (undo) and 3-finger tap (redo) once all fingers lift.
       if (_activeTouchPointers.isEmpty) {
         final DateTime? startedAt = _tapSessionStart;
         final bool withinDuration =
@@ -573,8 +827,11 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   }
 
   void _handlePointerCancel(PointerCancelEvent event) {
-    // Discard cancelled strokes (e.g., OS-level palm rejection cancelling an
-    // accidental palm contact).
+    if (event.pointer == _eyedropperPointerId) {
+      _clearEyedropperState();
+      return;
+    }
+
     if (event.pointer == _activeDrawingPointerId) {
       final String? cancelledId = _controller.activeStrokeState?.id;
       _controller.cancelActiveStroke();
@@ -613,83 +870,138 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   void _handlePointerSignal(PointerSignalEvent event) {
     if (event is PointerScrollEvent && _activeDrawingPointerId == null) {
       final double scaleFactor = math.exp(-event.scrollDelta.dy / 300.0);
-      _applyViewportDelta(
+      _transformController.value = ViewportMath.composeTransform(
+        currentMatrix: _transformController.value,
         previousFocal: event.localPosition,
         currentFocal: event.localPosition,
         scaleFactor: scaleFactor,
+        rotationDeltaRadians: 0.0,
+        minScale: widget.minScale,
+        maxScale: widget.maxScale,
       );
     }
   }
 
-  void _applyViewportDelta({
-    required Offset previousFocal,
-    required Offset currentFocal,
-    required double scaleFactor,
-  }) {
-    final Matrix4 currentMatrix = _transformController.value;
-    final double currentScale = currentMatrix.getMaxScaleOnAxis();
-    final double targetScale = (currentScale * scaleFactor).clamp(
-      widget.minScale,
-      widget.maxScale,
+  @override
+  Widget build(BuildContext context) {
+    return ClipRect(
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _handlePointerDown,
+        onPointerMove: _handlePointerMove,
+        onPointerHover: _handlePointerHover,
+        onPointerUp: _handlePointerUp,
+        onPointerCancel: _handlePointerCancel,
+        onPointerSignal: _handlePointerSignal,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            // Capture boundary enables on-demand eyedropper pixel sampling
+            // without any saveLayer or BackdropFilter overhead.
+            RepaintBoundary(
+              key: _captureBoundaryKey,
+              child: ColoredBox(
+                color: widget.backgroundColor,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        isComplex: true,
+                        willChange: false,
+                        painter: CommittedStrokesPainter(
+                          controller: _controller,
+                          transformationController: _transformController,
+                          layerManager: widget.layerManager,
+                          referenceImageCache: widget.referenceImageCache,
+                          pictureCache: _pictureCache,
+                          renderer: _strokeRenderer,
+                        ),
+                      ),
+                    ),
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        isComplex: false,
+                        willChange: true,
+                        painter: ActiveStrokePainter(
+                          controller: _controller,
+                          backgroundColor: widget.backgroundColor,
+                          transformationController: _transformController,
+                          layerManager: widget.layerManager,
+                          renderer: _strokeRenderer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // Live eyedropper color-loupe preview while sampling
+            if (_eyedropperLoupePosition != null &&
+                _eyedropperSampledColor != null)
+              Positioned(
+                key: const Key('eyedropper_loupe'),
+                left: _eyedropperLoupePosition!.dx - 28,
+                top: (_eyedropperLoupePosition!.dy - 72).clamp(
+                  8.0,
+                  double.infinity,
+                ),
+                child: IgnorePointer(
+                  child: _EyedropperLoupe(color: _eyedropperSampledColor!),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
-    final double appliedScale = targetScale / currentScale;
-
-    // Compose: T(currentFocal) * S(appliedScale) * T(-previousFocal) * currentMatrix
-    final Matrix4 delta = Matrix4.identity()
-      ..translateByDouble(currentFocal.dx, currentFocal.dy, 0.0, 1.0)
-      ..scaleByDouble(appliedScale, appliedScale, 1.0, 1.0)
-      ..translateByDouble(-previousFocal.dx, -previousFocal.dy, 0.0, 1.0);
-
-    _transformController.value = delta.multiplied(currentMatrix);
   }
+}
+
+class _EyedropperLoupe extends StatelessWidget {
+  const _EyedropperLoupe({required this.color});
+
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: widget.backgroundColor,
-      child: ClipRect(
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          onPointerDown: _handlePointerDown,
-          onPointerMove: _handlePointerMove,
-          onPointerHover: _handlePointerHover,
-          onPointerUp: _handlePointerUp,
-          onPointerCancel: _handlePointerCancel,
-          onPointerSignal: _handlePointerSignal,
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              RepaintBoundary(
-                child: CustomPaint(
-                  isComplex: true,
-                  willChange: false,
-                  painter: CommittedStrokesPainter(
-                    controller: _controller,
-                    transformationController: _transformController,
-                    layerManager: widget.layerManager,
-                    referenceImageCache: widget.referenceImageCache,
-                    pictureCache: _pictureCache,
-                    renderer: _strokeRenderer,
-                  ),
-                ),
-              ),
-              RepaintBoundary(
-                child: CustomPaint(
-                  isComplex: false,
-                  willChange: true,
-                  painter: ActiveStrokePainter(
-                    controller: _controller,
-                    backgroundColor: widget.backgroundColor,
-                    transformationController: _transformController,
-                    layerManager: widget.layerManager,
-                    renderer: _strokeRenderer,
-                  ),
-                ),
-              ),
+    final String hex = (color.toARGB32() & 0x00FFFFFF)
+        .toRadixString(16)
+        .toUpperCase()
+        .padLeft(6, '0');
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Container(
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            color: color,
+            shape: BoxShape.circle,
+            border: Border.all(color: const Color(0xFFFFFFFF), width: 3),
+            boxShadow: const <BoxShadow>[
+              BoxShadow(color: Color(0x55000000), blurRadius: 8),
             ],
           ),
         ),
-      ),
+        const SizedBox(height: 4),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: const Color(0xDD181A20),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            '#$hex',
+            style: const TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFFF1F5F9),
+              decoration: TextDecoration.none,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

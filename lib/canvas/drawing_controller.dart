@@ -47,6 +47,14 @@ class ActiveStrokeState {
     _points.add(point);
   }
 
+  /// Replaces all points of this active stroke (e.g. when QuickShape snaps
+  /// a hand-drawn stroke into a clean geometric shape).
+  void replacePoints(List<StrokePoint> nextPoints) {
+    _points
+      ..clear()
+      ..addAll(nextPoints);
+  }
+
   /// Materializes an immutable [Stroke] suitable for storage and serialization.
   Stroke toImmutableStroke() {
     return Stroke(
@@ -172,6 +180,16 @@ class DrawingController {
       return;
     }
     current.append(point);
+    _activeNotifier.notify();
+  }
+
+  /// Replaces the points of the currently active stroke (used by QuickShape).
+  void replaceActiveStrokePoints(List<StrokePoint> nextPoints) {
+    final ActiveStrokeState? current = _activeState;
+    if (current == null || nextPoints.isEmpty) {
+      return;
+    }
+    current.replacePoints(nextPoints);
     _activeNotifier.notify();
   }
 

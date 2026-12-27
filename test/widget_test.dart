@@ -60,6 +60,7 @@ void main() {
       expect(find.byKey(const Key('brush_marker')), findsOneWidget);
       expect(find.byKey(const Key('brush_eraser')), findsOneWidget);
       expect(find.byKey(const Key('color_picker_button')), findsOneWidget);
+      expect(find.byKey(const Key('eyedropper_button')), findsOneWidget);
       expect(find.byKey(const Key('stroke_settings_button')), findsOneWidget);
       expect(find.byKey(const Key('undo_button')), findsOneWidget);
       expect(find.byKey(const Key('redo_button')), findsOneWidget);
@@ -110,6 +111,11 @@ void main() {
         expect(find.byType(StrokeSettingsPanel), findsOneWidget);
         expect(find.byKey(const Key('stroke_width_slider')), findsOneWidget);
         expect(find.byKey(const Key('stroke_opacity_slider')), findsOneWidget);
+        expect(
+          find.byKey(const Key('stroke_stabilization_slider')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('quick_shape_toggle')), findsOneWidget);
 
         // Select marker brush from toolbar.
         await tester.tap(find.byKey(const Key('brush_marker')));
@@ -721,6 +727,75 @@ void main() {
 
         expect(undoCount, equals(1));
         expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.5));
+      },
+    );
+
+    testWidgets(
+      'rotates canvas freely with two fingers without drawing or triggering undo and snaps QuickShape on stylus hold',
+      (WidgetTester tester) async {
+        int undoCount = 0;
+        QuickShapeType? snappedType;
+        final DrawingController controller = DrawingController();
+        final TransformationController transform = TransformationController();
+        addTearDown(controller.dispose);
+        addTearDown(transform.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: controller,
+                transformationController: transform,
+                stylusOnly: true,
+                quickShapeEnabled: true,
+                quickShapeHoldDuration: const Duration(milliseconds: 120),
+                onTwoFingerTapUndo: () => undoCount++,
+                onQuickShapeSnapped: (QuickShapeType type) => snappedType = type,
+              ),
+            ),
+          ),
+        );
+
+        // 1. Two-finger twist rotates viewport by ~90° without drawing or undo.
+        final TestGesture f1 = await tester.startGesture(
+          const Offset(250, 250),
+          kind: PointerDeviceKind.touch,
+        );
+        final TestGesture f2 = await tester.startGesture(
+          const Offset(350, 250),
+          kind: PointerDeviceKind.touch,
+        );
+        await f2.moveTo(const Offset(320, 320));
+        await f2.moveTo(const Offset(250, 350));
+        await f1.up();
+        await f2.up();
+        await tester.pump();
+
+        expect(controller.strokes, isEmpty);
+        expect(undoCount, equals(0));
+        expect(
+          ViewportMath.extractRotationDegrees(transform.value).abs(),
+          greaterThan(25.0),
+        );
+
+        // Reset viewport to identity for QuickShape test.
+        transform.value = Matrix4.identity();
+
+        // 2. Draw a roughly straight line with stylus and hold still for 150ms.
+        final TestGesture stylus = await tester.startGesture(
+          const Offset(100, 150),
+          kind: PointerDeviceKind.stylus,
+        );
+        for (int i = 1; i <= 8; i++) {
+          await stylus.moveTo(Offset(100.0 + (i * 25.0), 150.0 + (i.isEven ? 2 : -2)));
+        }
+        await tester.pump(const Duration(milliseconds: 180));
+        await stylus.up();
+        await tester.pump();
+
+        expect(snappedType, equals(QuickShapeType.line));
+        expect(controller.strokes, hasLength(1));
+        expect(controller.strokes.first.points, hasLength(2));
       },
     );
   });

@@ -23,10 +23,12 @@ class FloatingToolbar extends StatelessWidget {
     this.isLayersPanelOpen = false,
     this.isTemplatesPanelOpen = false,
     this.isSyncPanelOpen = false,
+    this.isEyedropperActive = false,
     this.syncSessionInfo = SyncSessionInfo.disconnected,
     this.axis = Axis.horizontal,
     required this.onBrushSelected,
     required this.onToggleColorPicker,
+    this.onToggleEyedropper,
     required this.onToggleStrokeSettings,
     this.onToggleLayersPanel,
     this.onToggleTemplatesPanel,
@@ -82,6 +84,9 @@ class FloatingToolbar extends StatelessWidget {
   /// Whether the real-time session panel is currently visible.
   final bool isSyncPanelOpen;
 
+  /// Whether the eyedropper pixel-sampling tool is currently active.
+  final bool isEyedropperActive;
+
   /// Latest real-time sync connection status for the discreet toolbar badge.
   final SyncSessionInfo syncSessionInfo;
 
@@ -94,6 +99,9 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when the color swatch button is tapped.
   final VoidCallback onToggleColorPicker;
+
+  /// Called when the quick eyedropper button is tapped.
+  final VoidCallback? onToggleEyedropper;
 
   /// Called when the stroke settings button is tapped.
   final VoidCallback onToggleStrokeSettings;
@@ -237,6 +245,15 @@ class FloatingToolbar extends StatelessWidget {
           ),
         ),
       ),
+
+      if (onToggleEyedropper != null)
+        _BrushButton(
+          buttonKey: const Key('eyedropper_button'),
+          icon: Icons.colorize_outlined,
+          tooltip: 'Cuentagotas',
+          isSelected: isEyedropperActive,
+          onTap: onToggleEyedropper!,
+        ),
 
       SizedBox(width: isVertical ? 0 : 2, height: isVertical ? 2 : 0),
 

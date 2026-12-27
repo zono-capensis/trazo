@@ -394,10 +394,10 @@ class _CanvasScreenState extends State<CanvasScreen> {
     }
   }
 
-  void _handleDrawBlocked(LayerDrawBlockReason reason) {
+  void _showStatusNotice(String message) {
     _blockedNoticeTimer?.cancel();
     setState(() {
-      _blockedNoticeMessage = reason.message;
+      _blockedNoticeMessage = message;
     });
     _blockedNoticeTimer = Timer(const Duration(milliseconds: 2200), () {
       if (!mounted) {
@@ -407,6 +407,34 @@ class _CanvasScreenState extends State<CanvasScreen> {
         _blockedNoticeMessage = null;
       });
     });
+  }
+
+  void _handleDrawBlocked(LayerDrawBlockReason reason) {
+    _showStatusNotice(reason.message);
+  }
+
+  void _handleQuickShapeSnapped(QuickShapeType type) {
+    _showStatusNotice('QuickShape: ${type.label}');
+  }
+
+  void _handleEyedropperColorPicked(Color sampled) {
+    _toolController.selectColor(
+      sampled,
+      addToRecent: true,
+      switchFromEraser: true,
+    );
+    _toolController.setEyedropperActive(false);
+    _syncCoordinator.setLocalCursorColor(sampled);
+    _showStatusNotice('Color: #${ColorPickerPanel.formatHex(sampled)}');
+  }
+
+  void _handleToggleEyedropper() {
+    _closePopovers();
+    _toolController.toggleEyedropper();
+  }
+
+  void _resetViewport() {
+    _transformationController.value = Matrix4.identity();
   }
 
   void _handleDeleteLayer(String layerId) {
@@ -683,8 +711,12 @@ class _CanvasScreenState extends State<CanvasScreen> {
         color: _toolController.color,
         strokeWidth: _toolController.strokeWidth,
         opacity: _toolController.opacity,
+        stabilization: _toolController.stabilization,
+        quickShapeEnabled: _toolController.quickShapeEnabled,
         onStrokeWidthChanged: _toolController.setStrokeWidth,
         onOpacityChanged: _toolController.setOpacity,
+        onStabilizationChanged: _toolController.setStabilization,
+        onQuickShapeChanged: _toolController.setQuickShapeEnabled,
       ),
       _ActivePopover.layers => LayersPanel(
         layerManager: _layerManager,
@@ -729,6 +761,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         isLayersPanelOpen: _activePopover == _ActivePopover.layers,
         isTemplatesPanelOpen: _activePopover == _ActivePopover.templates,
         isSyncPanelOpen: _activePopover == _ActivePopover.syncSession,
+        isEyedropperActive: _toolController.eyedropperActive,
         syncSessionInfo: _syncCoordinator.sessionInfo,
         axis: isVertical ? Axis.vertical : Axis.horizontal,
         onOpenProjectsGallery: _openProjectsGallery,
@@ -739,6 +772,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         onDragEnd: _handleToolbarDragEnd,
         onBrushSelected: _handleBrushSelected,
         onToggleColorPicker: () => _togglePopover(_ActivePopover.colorPicker),
+        onToggleEyedropper: _handleToggleEyedropper,
         onToggleStrokeSettings: () =>
             _togglePopover(_ActivePopover.strokeSettings),
         onToggleLayersPanel: () => _togglePopover(_ActivePopover.layers),
@@ -898,11 +932,16 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 strokeColor: _toolController.color,
                 baseWidth: _toolController.strokeWidth,
                 opacity: _toolController.opacity,
+                stabilization: _toolController.stabilization,
+                quickShapeEnabled: _toolController.quickShapeEnabled,
+                eyedropperActive: _toolController.eyedropperActive,
                 stylusOnly: _toolController.stylusOnly,
                 onStrokeStarted: _syncCoordinator.notifyLocalStrokeStart,
                 onStrokePointAppended: _syncCoordinator.notifyLocalStrokePoint,
                 onStrokeCompleted: _handleStrokeCompleted,
                 onStrokeCancelled: _syncCoordinator.notifyLocalStrokeCancelled,
+                onQuickShapeSnapped: _handleQuickShapeSnapped,
+                onColorPicked: _handleEyedropperColorPicked,
                 onTwoFingerTapUndo: _handleLocalUndo,
                 onThreeFingerTapRedo: _handleLocalRedo,
                 onCursorMoved: (Offset scenePos, bool isDrawing) {
@@ -983,7 +1022,74 @@ class _CanvasScreenState extends State<CanvasScreen> {
               else
                 _buildToolbarChrome(context),
 
-              // Subtle visual notice when attempting to draw on a locked/hidden layer
+              // Discreet viewport rotation & zoom reset pill (visible when rotated or zoomed)
+              ListenableBuilder(
+                listenable: _transformationController,
+                builder: (BuildContext context, _) {
+                  final Matrix4 m = _transformationController.value;
+                  final double scale = ViewportMath.extractScale(m);
+                  final double degrees = ViewportMath.extractRotationDegrees(m);
+                  final bool isTransformed =
+                      degrees.abs() >= 1.0 || (scale - 1.0).abs() >= 0.03;
+                  if (!isTransformed) {
+                    return const SizedBox.shrink();
+                  }
+
+                  final int roundedDeg = degrees.round();
+                  final int roundedZoom = (scale * 100).round();
+
+                  return SafeArea(
+                    child: Align(
+                      alignment: Alignment.bottomLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Tooltip(
+                          message: 'Restablecer vista (0° / 100%)',
+                          child: Material(
+                            color: colors.surface.withValues(alpha: 0.90),
+                            elevation: 4,
+                            shape: StadiumBorder(
+                              side: BorderSide(color: colors.outlineVariant),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              key: const Key('reset_viewport_button'),
+                              onTap: _resetViewport,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 7,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.restart_alt,
+                                      size: 15,
+                                      color: colors.primary,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      '$roundedDeg° · $roundedZoom%',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: colors.onSurface,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+
+              // Subtle visual notice (locked layer, QuickShape snap, or eyedropper pick)
               if (_blockedNoticeMessage != null)
                 SafeArea(
                   child: Align(
