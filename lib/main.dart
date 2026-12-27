@@ -1,4 +1,5 @@
 import 'dart:async' show Timer;
+import 'dart:io' show File;
 
 import 'package:flutter/services.dart' show SystemChrome, SystemUiMode;
 import 'package:image_picker/image_picker.dart'
@@ -6,6 +7,7 @@ import 'package:image_picker/image_picker.dart'
 import 'package:material_ui/material_ui.dart';
 
 import 'canvas/canvas.dart';
+import 'export/export.dart';
 import 'models/models.dart';
 import 'state/state.dart';
 import 'storage/storage.dart';
@@ -30,6 +32,8 @@ class TrazoApp extends StatelessWidget {
     this.syncService,
     this.canvasRepository,
     this.offlineSyncQueue,
+    this.canvasExporter,
+    this.toolbarLayoutController,
     this.autoSaveDebounce = const Duration(seconds: 2),
     this.localAuthorId = 'local-user',
   });
@@ -46,30 +50,73 @@ class TrazoApp extends StatelessWidget {
   /// Optional injected [OfflineSyncQueue] (defaults to persistent file store).
   final OfflineSyncQueue? offlineSyncQueue;
 
+  /// Optional injected [CanvasExporter] for offscreen PNG/JPG export.
+  final CanvasExporter? canvasExporter;
+
+  /// Optional injected [ToolbarLayoutController] for docking & Zen mode state.
+  final ToolbarLayoutController? toolbarLayoutController;
+
   /// Quiet period before debounced auto-save persists changes to disk.
   final Duration autoSaveDebounce;
 
   /// Author identifier assigned to locally drawn strokes and sync messages.
   final String localAuthorId;
 
+  static ThemeData _buildDarkTheme() {
+    const ColorScheme darkScheme = ColorScheme(
+      brightness: Brightness.dark,
+      primary: Color(0xFF60A5FA),
+      onPrimary: Color(0xFF0B192E),
+      primaryContainer: Color(0xFF1E3A5F),
+      onPrimaryContainer: Color(0xFFDBEAFE),
+      secondary: Color(0xFF94A3B8),
+      onSecondary: Color(0xFF0F172A),
+      secondaryContainer: Color(0xFF282D38),
+      onSecondaryContainer: Color(0xFFE2E8F0),
+      tertiary: Color(0xFF34D399),
+      onTertiary: Color(0xFF052E16),
+      error: Color(0xFFF87171),
+      onError: Color(0xFF450A0A),
+      errorContainer: Color(0xFF7F1D1D),
+      onErrorContainer: Color(0xFFFEE2E2),
+      surface: Color(0xFF181A20),
+      onSurface: Color(0xFFF1F5F9),
+      onSurfaceVariant: Color(0xFF9CA3AF),
+      surfaceContainerLow: Color(0xFF1F222B),
+      surfaceContainerHighest: Color(0xFF2B303C),
+      outline: Color(0xFF4B5563),
+      outlineVariant: Color(0xFF333846),
+      inverseSurface: Color(0xFFF1F5F9),
+      onInverseSurface: Color(0xFF111827),
+      shadow: Color(0xFF000000),
+      scrim: Color(0xFF000000),
+    );
+
+    return ThemeData(
+      colorScheme: darkScheme,
+      useMaterial3: true,
+      dialogTheme: const DialogThemeData(
+        backgroundColor: Color(0xFF181A20),
+        surfaceTintColor: Color(0x00000000),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Trazo',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF1F2937),
-          brightness: Brightness.light,
-        ),
-        useMaterial3: true,
-      ),
+      theme: _buildDarkTheme(),
+      themeMode: ThemeMode.dark,
       home: CanvasScreen(
         localAuthorId: localAuthorId,
         onPickReferenceImage: onPickReferenceImage,
         syncService: syncService,
         canvasRepository: canvasRepository,
         offlineSyncQueue: offlineSyncQueue,
+        canvasExporter: canvasExporter,
+        toolbarLayoutController: toolbarLayoutController,
         autoSaveDebounce: autoSaveDebounce,
       ),
     );
@@ -85,8 +132,9 @@ enum _ActivePopover {
   syncSession,
 }
 
-/// Fullscreen drawing screen hosting [DrawingCanvas], layered rendering,
-/// templates, real-time sync cursors, local persistence, and a floating toolbar.
+/// Fullscreen tablet drawing screen hosting [DrawingCanvas], layered rendering,
+/// ergonomic dockable toolbar, Zen mode, multi-touch undo/redo, real-time sync,
+/// local persistence, and PNG/JPG export.
 class CanvasScreen extends StatefulWidget {
   /// Creates a [CanvasScreen].
   const CanvasScreen({
@@ -96,6 +144,8 @@ class CanvasScreen extends StatefulWidget {
     this.syncService,
     this.canvasRepository,
     this.offlineSyncQueue,
+    this.canvasExporter,
+    this.toolbarLayoutController,
     this.autoSaveDebounce = const Duration(seconds: 2),
   });
 
@@ -114,6 +164,12 @@ class CanvasScreen extends StatefulWidget {
   /// Optional injected persistent [OfflineSyncQueue].
   final OfflineSyncQueue? offlineSyncQueue;
 
+  /// Optional injected [CanvasExporter] for PNG/JPG export.
+  final CanvasExporter? canvasExporter;
+
+  /// Optional injected [ToolbarLayoutController] for docking & Zen mode.
+  final ToolbarLayoutController? toolbarLayoutController;
+
   /// Quiet period before debounced auto-save persists changes.
   final Duration autoSaveDebounce;
 
@@ -122,6 +178,7 @@ class CanvasScreen extends StatefulWidget {
 }
 
 class _CanvasScreenState extends State<CanvasScreen> {
+  final GlobalKey _toolbarKey = GlobalKey();
   late final DrawingHistory _drawingHistory;
   late final DrawingController _drawingController;
   final LayerManager _layerManager = LayerManager();
@@ -133,6 +190,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
   late final CanvasRepository _repository;
   late final AutoSaveController _autoSaveController;
+  late final CanvasExporter _exporter;
+  late final bool _ownsToolbarLayout;
+  late final ToolbarLayoutController _toolbarLayout;
   late final bool _ownsOfflineQueue;
   late final OfflineSyncQueue _offlineQueue;
   late final bool _ownsSyncService;
@@ -146,6 +206,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   _ActivePopover _activePopover = _ActivePopover.none;
   String? _blockedNoticeMessage;
   Timer? _blockedNoticeTimer;
+  Size _lastToolbarSize = const Size(320, 48);
 
   @override
   void initState() {
@@ -166,6 +227,11 @@ class _CanvasScreenState extends State<CanvasScreen> {
       snapshotBuilder: _buildDocumentSnapshot,
       debounceDuration: widget.autoSaveDebounce,
     );
+    _exporter = widget.canvasExporter ?? CanvasExporter();
+
+    _ownsToolbarLayout = widget.toolbarLayoutController == null;
+    _toolbarLayout =
+        widget.toolbarLayoutController ?? ToolbarLayoutController();
 
     _ownsOfflineQueue = widget.offlineSyncQueue == null;
     _offlineQueue =
@@ -210,8 +276,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         await _repository.saveDocument(_buildDocumentSnapshot());
       }
     } catch (_) {
-      // Storage bootstrap should never crash the drawing surface (e.g. in tests
-      // without platform channel bindings for path_provider).
+      // Storage bootstrap should never crash the drawing surface.
     }
   }
 
@@ -247,6 +312,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
   void dispose() {
     _blockedNoticeTimer?.cancel();
     _autoSaveController.dispose();
+    if (_ownsToolbarLayout) {
+      _toolbarLayout.dispose();
+    }
     _syncCoordinator.dispose();
     if (_ownsOfflineQueue) {
       _offlineQueue.dispose();
@@ -270,6 +338,11 @@ class _CanvasScreenState extends State<CanvasScreen> {
     setState(() {
       _activePopover = _ActivePopover.none;
     });
+  }
+
+  void _handleToggleZenMode() {
+    _closePopovers();
+    _toolbarLayout.toggleZenMode();
   }
 
   void _handleBrushSelected(BrushType brush) {
@@ -424,6 +497,42 @@ class _CanvasScreenState extends State<CanvasScreen> {
     );
   }
 
+  Future<void> _openExportDialog() async {
+    _closePopovers();
+    final Size viewportSize = MediaQuery.sizeOf(context);
+
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return ExportDialog(
+          logicalSize: viewportSize,
+          onSave: (ExportOptions options) async {
+            final ExportResult result = await _exporter.renderToBytes(
+              layers: _layerManager.layers,
+              strokes: _drawingHistory.strokes,
+              logicalSize: viewportSize,
+              options: options,
+              documentTitle: _currentDocumentTitle,
+              referenceImageCache: _referenceImageCache,
+            );
+            final File saved = await _exporter.saveExportToFile(result);
+            return 'Guardado: ${saved.path.split('/').last}';
+          },
+          onShare: (ExportOptions options) async {
+            await _exporter.exportAndShare(
+              layers: _layerManager.layers,
+              strokes: _drawingHistory.strokes,
+              logicalSize: viewportSize,
+              options: options,
+              documentTitle: _currentDocumentTitle,
+              referenceImageCache: _referenceImageCache,
+            );
+          },
+        );
+      },
+    );
+  }
+
   Future<void> _createNewProject() async {
     await _autoSaveController.flushNow();
     final List<CanvasDocumentSummary> existing = await _repository
@@ -519,6 +628,247 @@ class _CanvasScreenState extends State<CanvasScreen> {
     }
   }
 
+  void _handleToolbarDragStart(DragStartDetails details) {
+    _closePopovers();
+    final RenderBox? box =
+        _toolbarKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box != null && box.hasSize) {
+      _lastToolbarSize = box.size;
+      final Offset topLeft = box.localToGlobal(Offset.zero);
+      _toolbarLayout.beginDrag(topLeft);
+    } else {
+      _toolbarLayout.beginDrag(details.globalPosition);
+    }
+  }
+
+  void _handleToolbarDragUpdate(DragUpdateDetails details) {
+    final Size viewport = MediaQuery.sizeOf(context);
+    _toolbarLayout.updateDrag(
+      details.delta,
+      viewport,
+      toolbarSize: _lastToolbarSize,
+    );
+  }
+
+  void _handleToolbarDragEnd(DragEndDetails details) {
+    final Size viewport = MediaQuery.sizeOf(context);
+    final Offset center = Offset(
+      _toolbarLayout.floatingOffset.dx + (_lastToolbarSize.width * 0.5),
+      _toolbarLayout.floatingOffset.dy + (_lastToolbarSize.height * 0.5),
+    );
+    _toolbarLayout.finishDrag(center, viewport);
+  }
+
+  Widget? _buildActivePopoverWidget() {
+    return switch (_activePopover) {
+      _ActivePopover.none => null,
+      _ActivePopover.colorPicker => ColorPickerPanel(
+        selectedColor: _toolController.color,
+        recentColors: _toolController.recentColors,
+        onColorChanged: (Color color) {
+          _toolController.selectColor(color, switchFromEraser: true);
+          _syncCoordinator.setLocalCursorColor(color);
+        },
+        onColorCommitted: (Color color) {
+          _toolController.selectColor(
+            color,
+            addToRecent: true,
+            switchFromEraser: true,
+          );
+          _syncCoordinator.setLocalCursorColor(color);
+        },
+      ),
+      _ActivePopover.strokeSettings => StrokeSettingsPanel(
+        brushType: _toolController.brushType,
+        color: _toolController.color,
+        strokeWidth: _toolController.strokeWidth,
+        opacity: _toolController.opacity,
+        onStrokeWidthChanged: _toolController.setStrokeWidth,
+        onOpacityChanged: _toolController.setOpacity,
+      ),
+      _ActivePopover.layers => LayersPanel(
+        layerManager: _layerManager,
+        onDeleteLayer: _handleDeleteLayer,
+        onLocalLayerChanged: _handleLocalLayerChanged,
+      ),
+      _ActivePopover.templates => TemplatesPanel(
+        layerManager: _layerManager,
+        onImportReferenceImage: _handleImportReferenceImage,
+        onLocalLayerChanged: _handleLocalLayerChanged,
+      ),
+      _ActivePopover.syncSession => SyncSessionPanel(
+        sessionInfo: _syncCoordinator.sessionInfo,
+        displayName: _syncCoordinator.localDisplayName,
+        onDisplayNameChanged: _syncCoordinator.setLocalDisplayName,
+        onCreateRoom: (String? customUrl) async {
+          await _syncService.createRoom(serverUrl: customUrl);
+        },
+        onJoinRoom: (String roomCode, String serverUrl) async {
+          await _syncService.joinRoom(roomCode: roomCode, serverUrl: serverUrl);
+        },
+        onDisconnect: _syncService.disconnect,
+      ),
+    };
+  }
+
+  Widget _buildToolbarChrome(BuildContext context) {
+    final bool isVertical = _toolbarLayout.isVertical;
+    final Widget toolbar = KeyedSubtree(
+      key: _toolbarKey,
+      child: FloatingToolbar(
+        selectedBrush: _toolController.brushType,
+        selectedColor: _toolController.color,
+        strokeWidth: _toolController.strokeWidth,
+        opacity: _toolController.opacity,
+        stylusOnly: _toolController.stylusOnly,
+        canUndo: _drawingHistory.canUndo,
+        canRedo: _drawingHistory.canRedo,
+        hasStrokes: _drawingHistory.hasStrokes,
+        isColorPickerOpen: _activePopover == _ActivePopover.colorPicker,
+        isStrokeSettingsOpen: _activePopover == _ActivePopover.strokeSettings,
+        isLayersPanelOpen: _activePopover == _ActivePopover.layers,
+        isTemplatesPanelOpen: _activePopover == _ActivePopover.templates,
+        isSyncPanelOpen: _activePopover == _ActivePopover.syncSession,
+        syncSessionInfo: _syncCoordinator.sessionInfo,
+        axis: isVertical ? Axis.vertical : Axis.horizontal,
+        onOpenProjectsGallery: _openProjectsGallery,
+        onOpenExportDialog: _openExportDialog,
+        onToggleZenMode: _handleToggleZenMode,
+        onDragStart: _handleToolbarDragStart,
+        onDragUpdate: _handleToolbarDragUpdate,
+        onDragEnd: _handleToolbarDragEnd,
+        onBrushSelected: _handleBrushSelected,
+        onToggleColorPicker: () => _togglePopover(_ActivePopover.colorPicker),
+        onToggleStrokeSettings: () =>
+            _togglePopover(_ActivePopover.strokeSettings),
+        onToggleLayersPanel: () => _togglePopover(_ActivePopover.layers),
+        onToggleTemplatesPanel: () => _togglePopover(_ActivePopover.templates),
+        onToggleSyncPanel: () => _togglePopover(_ActivePopover.syncSession),
+        onUndo: _handleLocalUndo,
+        onRedo: _handleLocalRedo,
+        onClearCanvas: _confirmClearCanvas,
+        onToggleStylusOnly: _toolController.toggleStylusOnly,
+      ),
+    );
+
+    final Widget? popover = _buildActivePopoverWidget();
+
+    if (_toolbarLayout.isDragging ||
+        _toolbarLayout.dockEdge == ToolbarDockEdge.floating) {
+      return Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Positioned(
+            left: _toolbarLayout.floatingOffset.dx,
+            top: _toolbarLayout.floatingOffset.dy,
+            child: toolbar,
+          ),
+          if (popover != null && !_toolbarLayout.isDragging)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.center,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: popover,
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    switch (_toolbarLayout.dockEdge) {
+      case ToolbarDockEdge.top:
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12, left: 12, right: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  toolbar,
+                  if (popover != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: popover,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+      case ToolbarDockEdge.bottom:
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 12, left: 12, right: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (popover != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: popover,
+                    ),
+                  toolbar,
+                ],
+              ),
+            ),
+          ),
+        );
+
+      case ToolbarDockEdge.left:
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(left: 12, top: 12, bottom: 12),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  toolbar,
+                  if (popover != null)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 10),
+                      child: popover,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+      case ToolbarDockEdge.right:
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 12, top: 12, bottom: 12),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  if (popover != null)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: popover,
+                    ),
+                  toolbar,
+                ],
+              ),
+            ),
+          ),
+        );
+
+      case ToolbarDockEdge.floating:
+        return const SizedBox.shrink();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
@@ -532,6 +882,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
           _layerManager,
           _syncCoordinator,
           _autoSaveController,
+          _toolbarLayout,
         ]),
         builder: (BuildContext context, _) {
           return Stack(
@@ -552,6 +903,8 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 onStrokePointAppended: _syncCoordinator.notifyLocalStrokePoint,
                 onStrokeCompleted: _handleStrokeCompleted,
                 onStrokeCancelled: _syncCoordinator.notifyLocalStrokeCancelled,
+                onTwoFingerTapUndo: _handleLocalUndo,
+                onThreeFingerTapRedo: _handleLocalRedo,
                 onCursorMoved: (Offset scenePos, bool isDrawing) {
                   _syncCoordinator.notifyLocalCursor(
                     scenePosition: scenePos,
@@ -569,7 +922,8 @@ class _CanvasScreenState extends State<CanvasScreen> {
               ),
 
               // Transparent barrier to dismiss open popovers without smudging
-              if (_activePopover != _ActivePopover.none)
+              if (!_toolbarLayout.isZenMode &&
+                  _activePopover != _ActivePopover.none)
                 Positioned.fill(
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
@@ -578,139 +932,56 @@ class _CanvasScreenState extends State<CanvasScreen> {
                   ),
                 ),
 
-              // Floating toolbar + anchored popovers
-              SafeArea(
-                child: Align(
-                  alignment: Alignment.topCenter,
-                  child: Padding(
-                    padding: const EdgeInsets.only(
-                      top: 12,
-                      left: 12,
-                      right: 12,
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        FloatingToolbar(
-                          selectedBrush: _toolController.brushType,
-                          selectedColor: _toolController.color,
-                          strokeWidth: _toolController.strokeWidth,
-                          opacity: _toolController.opacity,
-                          stylusOnly: _toolController.stylusOnly,
-                          canUndo: _drawingHistory.canUndo,
-                          canRedo: _drawingHistory.canRedo,
-                          hasStrokes: _drawingHistory.hasStrokes,
-                          isColorPickerOpen:
-                              _activePopover == _ActivePopover.colorPicker,
-                          isStrokeSettingsOpen:
-                              _activePopover == _ActivePopover.strokeSettings,
-                          isLayersPanelOpen:
-                              _activePopover == _ActivePopover.layers,
-                          isTemplatesPanelOpen:
-                              _activePopover == _ActivePopover.templates,
-                          isSyncPanelOpen:
-                              _activePopover == _ActivePopover.syncSession,
-                          syncSessionInfo: _syncCoordinator.sessionInfo,
-                          onOpenProjectsGallery: _openProjectsGallery,
-                          onBrushSelected: _handleBrushSelected,
-                          onToggleColorPicker: () =>
-                              _togglePopover(_ActivePopover.colorPicker),
-                          onToggleStrokeSettings: () =>
-                              _togglePopover(_ActivePopover.strokeSettings),
-                          onToggleLayersPanel: () =>
-                              _togglePopover(_ActivePopover.layers),
-                          onToggleTemplatesPanel: () =>
-                              _togglePopover(_ActivePopover.templates),
-                          onToggleSyncPanel: () =>
-                              _togglePopover(_ActivePopover.syncSession),
-                          onUndo: _handleLocalUndo,
-                          onRedo: _handleLocalRedo,
-                          onClearCanvas: _confirmClearCanvas,
-                          onToggleStylusOnly: _toolController.toggleStylusOnly,
+              // Zen mode restore pill vs full ergonomic dockable toolbar
+              if (_toolbarLayout.isZenMode)
+                SafeArea(
+                  child: Align(
+                    alignment: Alignment.topRight,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Tooltip(
+                        message: 'Salir de pantalla limpia',
+                        child: Material(
+                          color: colors.surface.withValues(alpha: 0.78),
+                          elevation: 3,
+                          shape: const StadiumBorder(),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: const Key('exit_zen_mode_button'),
+                            onTap: _handleToggleZenMode,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.fullscreen_exit,
+                                    size: 16,
+                                    color: colors.onSurface,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    'Mostrar barra',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.onSurface,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
-                        if (_activePopover == _ActivePopover.colorPicker)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: ColorPickerPanel(
-                              selectedColor: _toolController.color,
-                              recentColors: _toolController.recentColors,
-                              onColorChanged: (Color color) {
-                                _toolController.selectColor(
-                                  color,
-                                  switchFromEraser: true,
-                                );
-                                _syncCoordinator.setLocalCursorColor(color);
-                              },
-                              onColorCommitted: (Color color) {
-                                _toolController.selectColor(
-                                  color,
-                                  addToRecent: true,
-                                  switchFromEraser: true,
-                                );
-                                _syncCoordinator.setLocalCursorColor(color);
-                              },
-                            ),
-                          ),
-                        if (_activePopover == _ActivePopover.strokeSettings)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: StrokeSettingsPanel(
-                              brushType: _toolController.brushType,
-                              color: _toolController.color,
-                              strokeWidth: _toolController.strokeWidth,
-                              opacity: _toolController.opacity,
-                              onStrokeWidthChanged:
-                                  _toolController.setStrokeWidth,
-                              onOpacityChanged: _toolController.setOpacity,
-                            ),
-                          ),
-                        if (_activePopover == _ActivePopover.layers)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: LayersPanel(
-                              layerManager: _layerManager,
-                              onDeleteLayer: _handleDeleteLayer,
-                              onLocalLayerChanged: _handleLocalLayerChanged,
-                            ),
-                          ),
-                        if (_activePopover == _ActivePopover.templates)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: TemplatesPanel(
-                              layerManager: _layerManager,
-                              onImportReferenceImage:
-                                  _handleImportReferenceImage,
-                              onLocalLayerChanged: _handleLocalLayerChanged,
-                            ),
-                          ),
-                        if (_activePopover == _ActivePopover.syncSession)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: SyncSessionPanel(
-                              sessionInfo: _syncCoordinator.sessionInfo,
-                              displayName: _syncCoordinator.localDisplayName,
-                              onDisplayNameChanged:
-                                  _syncCoordinator.setLocalDisplayName,
-                              onCreateRoom: (String? customUrl) async {
-                                await _syncService.createRoom(
-                                  serverUrl: customUrl,
-                                );
-                              },
-                              onJoinRoom:
-                                  (String roomCode, String serverUrl) async {
-                                    await _syncService.joinRoom(
-                                      roomCode: roomCode,
-                                      serverUrl: serverUrl,
-                                    );
-                                  },
-                              onDisconnect: _syncService.disconnect,
-                            ),
-                          ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
+                )
+              else
+                _buildToolbarChrome(context),
 
               // Subtle visual notice when attempting to draw on a locked/hidden layer
               if (_blockedNoticeMessage != null)
@@ -722,9 +993,11 @@ class _CanvasScreenState extends State<CanvasScreen> {
                       child: IgnorePointer(
                         child: Material(
                           key: const Key('layer_blocked_banner'),
-                          color: colors.inverseSurface.withValues(alpha: 0.92),
+                          color: colors.surface.withValues(alpha: 0.94),
                           elevation: 4,
-                          shape: const StadiumBorder(),
+                          shape: StadiumBorder(
+                            side: BorderSide(color: colors.outlineVariant),
+                          ),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,
@@ -736,7 +1009,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                                 Icon(
                                   Icons.lock_outline,
                                   size: 15,
-                                  color: colors.onInverseSurface,
+                                  color: colors.primary,
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
@@ -744,7 +1017,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w500,
-                                    color: colors.onInverseSurface,
+                                    color: colors.onSurface,
                                   ),
                                 ),
                               ],

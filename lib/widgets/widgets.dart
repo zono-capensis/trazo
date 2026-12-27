@@ -1,4 +1,5 @@
 export 'color_picker.dart';
+export 'export_dialog.dart';
 export 'floating_toolbar.dart';
 export 'layers_panel.dart';
 export 'projects_gallery_dialog.dart';

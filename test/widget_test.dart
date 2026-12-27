@@ -1,14 +1,50 @@
+import 'dart:io' show File;
+import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:trazo/canvas/canvas.dart';
+import 'package:trazo/export/export.dart';
 import 'package:trazo/main.dart';
 import 'package:trazo/models/models.dart';
 import 'package:trazo/state/state.dart';
 import 'package:trazo/storage/storage.dart';
 import 'package:trazo/sync/sync.dart';
 import 'package:trazo/widgets/widgets.dart';
+
+class _StubCanvasExporter extends CanvasExporter {
+  ExportOptions? lastOptions;
+  ExportResult? lastSavedResult;
+
+  @override
+  Future<ExportResult> renderToBytes({
+    required List<DrawingLayer> layers,
+    required List<Stroke> strokes,
+    required Size logicalSize,
+    required ExportOptions options,
+    String documentTitle = 'trazo',
+    ReferenceImageCache? referenceImageCache,
+  }) async {
+    lastOptions = options;
+    return ExportResult(
+      bytes: Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xD9]),
+      pixelWidth: (logicalSize.width * options.scale.factor).round(),
+      pixelHeight: (logicalSize.height * options.scale.factor).round(),
+      format: options.format,
+      suggestedFileName: CanvasExporter.buildFileName(
+        documentTitle: documentTitle,
+        options: options,
+      ),
+    );
+  }
+
+  @override
+  Future<File> saveExportToFile(ExportResult result) async {
+    lastSavedResult = result;
+    return File('/virtual_exports/${result.suggestedFileName}');
+  }
+}
 
 void main() {
   group('TrazoApp floating toolbar & tools UI', () {
@@ -31,7 +67,9 @@ void main() {
       expect(find.byKey(const Key('projects_gallery_button')), findsOneWidget);
       expect(find.byKey(const Key('layers_panel_button')), findsOneWidget);
       expect(find.byKey(const Key('templates_panel_button')), findsOneWidget);
+      expect(find.byKey(const Key('export_canvas_button')), findsOneWidget);
       expect(find.byKey(const Key('sync_session_button')), findsOneWidget);
+      expect(find.byKey(const Key('zen_mode_button')), findsOneWidget);
       expect(find.text('Solo lápiz'), findsOneWidget);
       expect(find.byIcon(Icons.edit), findsOneWidget);
 
@@ -377,6 +415,69 @@ void main() {
         expect(await repository.listDocuments(), hasLength(1));
       },
     );
+
+    testWidgets(
+      'supports Zen mode collapse/restore, dark theme, and ExportDialog save flow',
+      (WidgetTester tester) async {
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        final InMemorySyncService syncService = InMemorySyncService(
+          localAuthorId: 'local-user',
+          hub: InMemorySyncHub(),
+        );
+        final _StubCanvasExporter exporter = _StubCanvasExporter();
+        addTearDown(() async {
+          await syncService.dispose();
+          offlineQueue.dispose();
+        });
+
+        await tester.pumpWidget(
+          TrazoApp(
+            canvasRepository: repository,
+            offlineSyncQueue: offlineQueue,
+            syncService: syncService,
+            canvasExporter: exporter,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Enter Zen mode -> FloatingToolbar collapses, restore pill appears.
+        await tester.ensureVisible(find.byKey(const Key('zen_mode_button')));
+        await tester.tap(find.byKey(const Key('zen_mode_button')));
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.byType(FloatingToolbar), findsNothing);
+        expect(find.byKey(const Key('exit_zen_mode_button')), findsOneWidget);
+
+        // Exit Zen mode -> FloatingToolbar returns.
+        await tester.tap(find.byKey(const Key('exit_zen_mode_button')));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(FloatingToolbar), findsOneWidget);
+
+        // Open ExportDialog, switch to JPG 2x, and save via stubbed exporter.
+        await tester.ensureVisible(
+          find.byKey(const Key('export_canvas_button')),
+        );
+        await tester.tap(find.byKey(const Key('export_canvas_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ExportDialog), findsOneWidget);
+        await tester.tap(find.byKey(const Key('export_format_jpg')));
+        await tester.tap(find.byKey(const Key('export_scale_2x')));
+        await tester.pump();
+        expect(find.text('1600 × 1200 px'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('export_save_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(exporter.lastOptions?.format, equals(ExportFormat.jpg));
+        expect(exporter.lastOptions?.scale, equals(ExportScale.x2));
+        expect(exporter.lastSavedResult, isNotNull);
+        expect(find.byKey(const Key('export_status_message')), findsOneWidget);
+        expect(find.textContaining('.jpg'), findsOneWidget);
+      },
+    );
   });
 
   group('DrawingCanvas input & palm rejection', () {
@@ -542,6 +643,84 @@ void main() {
 
         expect(controller.strokes, isEmpty);
         expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.2));
+      },
+    );
+
+    testWidgets(
+      'triggers undo on quick 2-finger tap and redo on quick 3-finger tap without interfering with pinch-zoom',
+      (WidgetTester tester) async {
+        int undoCount = 0;
+        int redoCount = 0;
+        final DrawingController controller = DrawingController();
+        final TransformationController transform = TransformationController();
+        addTearDown(controller.dispose);
+        addTearDown(transform.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: controller,
+                transformationController: transform,
+                stylusOnly: true,
+                onTwoFingerTapUndo: () => undoCount++,
+                onThreeFingerTapRedo: () => redoCount++,
+              ),
+            ),
+          ),
+        );
+
+        // Quick 2-finger tap -> undo.
+        final TestGesture f1 = await tester.startGesture(
+          const Offset(200, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        final TestGesture f2 = await tester.startGesture(
+          const Offset(260, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        await f1.up();
+        await f2.up();
+        await tester.pump();
+        expect(undoCount, equals(1));
+        expect(redoCount, equals(0));
+
+        // Quick 3-finger tap -> redo.
+        final TestGesture r1 = await tester.startGesture(
+          const Offset(200, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        final TestGesture r2 = await tester.startGesture(
+          const Offset(260, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        final TestGesture r3 = await tester.startGesture(
+          const Offset(320, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        await r1.up();
+        await r2.up();
+        await r3.up();
+        await tester.pump();
+        expect(undoCount, equals(1));
+        expect(redoCount, equals(1));
+
+        // 2-finger pinch-zoom (significant movement) -> must NOT trigger undo!
+        final TestGesture z1 = await tester.startGesture(
+          const Offset(200, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        final TestGesture z2 = await tester.startGesture(
+          const Offset(300, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        await z2.moveTo(const Offset(420, 200));
+        await z1.up();
+        await z2.up();
+        await tester.pump();
+
+        expect(undoCount, equals(1));
+        expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.5));
       },
     );
   });

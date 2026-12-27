@@ -1,3 +1,4 @@
+export 'committed_picture_cache.dart';
 export 'drawing_canvas.dart';
 export 'drawing_controller.dart';
 export 'pressure_normalizer.dart';

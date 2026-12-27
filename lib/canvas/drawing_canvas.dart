@@ -19,6 +19,7 @@ import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/layer_manager.dart';
+import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
 import 'reference_image_cache.dart';
@@ -60,6 +61,8 @@ class DrawingCanvas extends StatefulWidget {
     this.onStrokeCancelled,
     this.onCursorMoved,
     this.onDrawBlocked,
+    this.onTwoFingerTapUndo,
+    this.onThreeFingerTapRedo,
   }) : assert(baseWidth > 0.0),
        assert(opacity >= 0.0 && opacity <= 1.0),
        assert(minScale > 0.0),
@@ -132,15 +135,24 @@ class DrawingCanvas extends StatefulWidget {
   /// hidden, locked, or template layer.
   final ValueChanged<LayerDrawBlockReason>? onDrawBlocked;
 
+  /// Optional callback triggered on a quick two-finger tap (undo gesture).
+  final VoidCallback? onTwoFingerTapUndo;
+
+  /// Optional callback triggered on a quick three-finger tap (redo gesture).
+  final VoidCallback? onThreeFingerTapRedo;
+
   @override
   State<DrawingCanvas> createState() => _DrawingCanvasState();
 }
 
 class _DrawingCanvasState extends State<DrawingCanvas> {
   static const double _minScenePointDistanceSquared = 0.25; // 0.5 logical px
+  static const double _multiTapSlopPixels = 18.0;
+  static const Duration _multiTapMaxDuration = Duration(milliseconds: 300);
 
   DrawingController? _ownedController;
   TransformationController? _ownedTransformController;
+  final CommittedPictureCache _pictureCache = CommittedPictureCache();
 
   DrawingController get _controller => widget.controller ?? _ownedController!;
   TransformationController get _transformController =>
@@ -156,8 +168,14 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   double? _lastNormalizedPressure;
 
   /// Active finger/palm (`PointerDeviceKind.touch`) contacts tracked in
-  /// viewport coordinates for two-finger zoom & pan.
+  /// viewport coordinates for two-finger zoom & pan and multi-finger taps.
   final Map<int, Offset> _activeTouchPointers = <int, Offset>{};
+
+  /// Multi-finger tap recognition state (2-finger undo / 3-finger redo).
+  final Map<int, Offset> _tapInitialPositions = <int, Offset>{};
+  DateTime? _tapSessionStart;
+  int _maxSimultaneousTouches = 0;
+  bool _tapDisqualified = false;
 
   /// The two pointer IDs currently driving a two-finger viewport gesture.
   List<int>? _viewportGesturePointerIds;
@@ -229,9 +247,17 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
 
   @override
   void dispose() {
+    _pictureCache.dispose();
     _ownedController?.dispose();
     _ownedTransformController?.dispose();
     super.dispose();
+  }
+
+  void _resetMultiTapSession() {
+    _tapInitialPositions.clear();
+    _tapSessionStart = null;
+    _maxSimultaneousTouches = 0;
+    _tapDisqualified = false;
   }
 
   void _resetDrawingPointer() {
@@ -341,13 +367,19 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     final bool isStylus = PressureNormalizer.isStylusKind(event.kind);
 
     if (isStylus) {
+      // Stylus activity always disqualifies any touch multi-tap gesture.
+      _tapDisqualified = true;
       // Stylus always has top priority: if a non-stylus stroke was somehow
       // active, discard it; otherwise start a stylus stroke immediately.
       if (_activeDrawingPointerId != null &&
           _activeDrawingPointerKind != null &&
           !PressureNormalizer.isStylusKind(_activeDrawingPointerKind!)) {
+        final String? cancelledId = _controller.activeStrokeState?.id;
         _controller.cancelActiveStroke();
         _resetDrawingPointer();
+        if (cancelledId != null) {
+          widget.onStrokeCancelled?.call(cancelledId);
+        }
       }
       if (_activeDrawingPointerId == null) {
         _startDrawingWithEvent(event);
@@ -358,6 +390,29 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     if (event.kind == PointerDeviceKind.touch) {
       _activeTouchPointers[event.pointer] = event.localPosition;
 
+      // Track multi-finger tap candidate (2-finger undo / 3-finger redo).
+      if (_activeDrawingPointerId != null &&
+          _activeDrawingPointerKind != PointerDeviceKind.touch) {
+        _tapDisqualified = true;
+      } else {
+        if (_activeTouchPointers.length == 1) {
+          _tapSessionStart = DateTime.now();
+          _tapInitialPositions
+            ..clear()
+            ..[event.pointer] = event.localPosition;
+          _maxSimultaneousTouches = 1;
+          _tapDisqualified = false;
+        } else {
+          _tapInitialPositions[event.pointer] = event.localPosition;
+          if (_activeTouchPointers.length > _maxSimultaneousTouches) {
+            _maxSimultaneousTouches = _activeTouchPointers.length;
+          }
+          if (_activeTouchPointers.length > 3) {
+            _tapDisqualified = true;
+          }
+        }
+      }
+
       // Strict palm rejection: when stylusOnly is enabled, touches NEVER draw.
       if (widget.stylusOnly) {
         if (_activeTouchPointers.length == 2 &&
@@ -367,14 +422,18 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         return;
       }
 
-      // Non-stylus-only mode: 1 finger draws, 2 fingers smoothly zoom/pan
-      // without smudging the canvas.
+      // Non-stylus-only mode: 1 finger draws, 2+ fingers cancel any tentative
+      // touch stroke and smoothly zoom/pan or recognize multi-finger tap.
       if (_activeTouchPointers.length == 1 && _activeDrawingPointerId == null) {
         _startDrawingWithEvent(event);
       } else if (_activeTouchPointers.length >= 2) {
         if (_activeDrawingPointerKind == PointerDeviceKind.touch) {
+          final String? cancelledId = _controller.activeStrokeState?.id;
           _controller.cancelActiveStroke();
           _resetDrawingPointer();
+          if (cancelledId != null) {
+            widget.onStrokeCancelled?.call(cancelledId);
+          }
         }
         if (_viewportGesturePointerIds == null) {
           _beginViewportGestureIfReady();
@@ -413,6 +472,13 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     if (event.kind == PointerDeviceKind.touch &&
         _activeTouchPointers.containsKey(event.pointer)) {
       _activeTouchPointers[event.pointer] = event.localPosition;
+
+      // Disqualify multi-finger tap if any finger moves beyond slop (pan/zoom).
+      final Offset? initialPos = _tapInitialPositions[event.pointer];
+      if (initialPos != null &&
+          (event.localPosition - initialPos).distance > _multiTapSlopPixels) {
+        _tapDisqualified = true;
+      }
 
       // Never pan/zoom while a stylus stroke is actively drawing (palm resting).
       if (_activeDrawingPointerId != null) {
@@ -487,6 +553,22 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         _endViewportGesture();
         _beginViewportGestureIfReady();
       }
+
+      // Evaluate 2-finger tap (undo) and 3-finger tap (redo) once all fingers lift.
+      if (_activeTouchPointers.isEmpty) {
+        final DateTime? startedAt = _tapSessionStart;
+        final bool withinDuration =
+            startedAt != null &&
+            DateTime.now().difference(startedAt) <= _multiTapMaxDuration;
+        if (!_tapDisqualified && withinDuration) {
+          if (_maxSimultaneousTouches == 2) {
+            widget.onTwoFingerTapUndo?.call();
+          } else if (_maxSimultaneousTouches == 3) {
+            widget.onThreeFingerTapRedo?.call();
+          }
+        }
+        _resetMultiTapSession();
+      }
     }
   }
 
@@ -503,6 +585,10 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     }
 
     if (_activeTouchPointers.remove(event.pointer) != null) {
+      _tapDisqualified = true;
+      if (_activeTouchPointers.isEmpty) {
+        _resetMultiTapSession();
+      }
       if (_activeTouchPointers.length < 2) {
         _endViewportGesture();
       } else if (_viewportGesturePointerIds != null &&
@@ -582,6 +668,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                     transformationController: _transformController,
                     layerManager: widget.layerManager,
                     referenceImageCache: widget.referenceImageCache,
+                    pictureCache: _pictureCache,
                     renderer: _strokeRenderer,
                   ),
                 ),

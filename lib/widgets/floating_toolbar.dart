@@ -3,11 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../models/brush_type.dart';
 import '../sync/sync_service.dart';
 
-/// Compact, non-intrusive floating toolbar docked over the fullscreen canvas.
-///
-/// Houses brush selection (`pen`, `pencil`, `marker`, `eraser`), color swatch
-/// trigger, stroke width/opacity trigger, undo/redo, clear canvas, and the
-/// stylus-only palm-rejection toggle.
+/// Ergonomic, compact floating toolbar for Android tablets that adapts cleanly
+/// to horizontal (`top`, `bottom`, `floating`) or vertical (`left`, `right`)
+/// docking orientations for both right-handed and left-handed users.
 class FloatingToolbar extends StatelessWidget {
   /// Creates a [FloatingToolbar].
   const FloatingToolbar({
@@ -26,6 +24,7 @@ class FloatingToolbar extends StatelessWidget {
     this.isTemplatesPanelOpen = false,
     this.isSyncPanelOpen = false,
     this.syncSessionInfo = SyncSessionInfo.disconnected,
+    this.axis = Axis.horizontal,
     required this.onBrushSelected,
     required this.onToggleColorPicker,
     required this.onToggleStrokeSettings,
@@ -33,6 +32,11 @@ class FloatingToolbar extends StatelessWidget {
     this.onToggleTemplatesPanel,
     this.onToggleSyncPanel,
     this.onOpenProjectsGallery,
+    this.onOpenExportDialog,
+    this.onToggleZenMode,
+    this.onDragStart,
+    this.onDragUpdate,
+    this.onDragEnd,
     required this.onUndo,
     required this.onRedo,
     required this.onClearCanvas,
@@ -81,6 +85,10 @@ class FloatingToolbar extends StatelessWidget {
   /// Latest real-time sync connection status for the discreet toolbar badge.
   final SyncSessionInfo syncSessionInfo;
 
+  /// Layout axis (`Axis.horizontal` for top/bottom/floating, `Axis.vertical`
+  /// for left/right docked edges).
+  final Axis axis;
+
   /// Called when a brush icon is tapped.
   final ValueChanged<BrushType> onBrushSelected;
 
@@ -102,6 +110,17 @@ class FloatingToolbar extends StatelessWidget {
   /// Called when the projects gallery button is tapped.
   final VoidCallback? onOpenProjectsGallery;
 
+  /// Called when the export button is tapped.
+  final VoidCallback? onOpenExportDialog;
+
+  /// Called when the Zen / distraction-free toggle button is tapped.
+  final VoidCallback? onToggleZenMode;
+
+  /// Optional drag handle callbacks for dragging and edge-docking the toolbar.
+  final GestureDragStartCallback? onDragStart;
+  final GestureDragUpdateCallback? onDragUpdate;
+  final GestureDragEndCallback? onDragEnd;
+
   /// Called when the undo button is tapped.
   final VoidCallback onUndo;
 
@@ -117,222 +136,274 @@ class FloatingToolbar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
+    final bool isVertical = axis == Axis.vertical;
+
+    final List<Widget> items = <Widget>[
+      if (onDragUpdate != null) ...<Widget>[
+        Tooltip(
+          message: 'Arrastrar para acoplar a cualquier borde',
+          child: GestureDetector(
+            key: const Key('toolbar_drag_handle'),
+            behavior: HitTestBehavior.opaque,
+            onPanStart: onDragStart,
+            onPanUpdate: onDragUpdate,
+            onPanEnd: onDragEnd,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: isVertical ? 6 : 4,
+                vertical: isVertical ? 4 : 6,
+              ),
+              child: Icon(
+                isVertical ? Icons.drag_handle : Icons.drag_indicator,
+                size: 16,
+                color: colors.onSurfaceVariant.withValues(alpha: 0.75),
+              ),
+            ),
+          ),
+        ),
+      ],
+      if (onOpenProjectsGallery != null) ...<Widget>[
+        _BrushButton(
+          buttonKey: const Key('projects_gallery_button'),
+          icon: Icons.folder_outlined,
+          tooltip: 'Mis lienzos',
+          isSelected: false,
+          onTap: onOpenProjectsGallery!,
+        ),
+        _ToolbarDivider(axis: axis),
+      ],
+      _BrushButton(
+        buttonKey: const Key('brush_pen'),
+        icon: Icons.drive_file_rename_outline,
+        tooltip: BrushType.pen.label,
+        isSelected: selectedBrush == BrushType.pen,
+        onTap: () => onBrushSelected(BrushType.pen),
+      ),
+      _BrushButton(
+        buttonKey: const Key('brush_pencil'),
+        icon: Icons.draw_outlined,
+        tooltip: BrushType.pencil.label,
+        isSelected: selectedBrush == BrushType.pencil,
+        onTap: () => onBrushSelected(BrushType.pencil),
+      ),
+      _BrushButton(
+        buttonKey: const Key('brush_marker'),
+        icon: Icons.brush_outlined,
+        tooltip: BrushType.marker.label,
+        isSelected: selectedBrush == BrushType.marker,
+        onTap: () => onBrushSelected(BrushType.marker),
+      ),
+      _BrushButton(
+        buttonKey: const Key('brush_eraser'),
+        icon: Icons.auto_fix_normal,
+        tooltip: BrushType.eraser.label,
+        isSelected: selectedBrush == BrushType.eraser,
+        onTap: () => onBrushSelected(BrushType.eraser),
+      ),
+
+      _ToolbarDivider(axis: axis),
+
+      // Color selector trigger
+      Tooltip(
+        message: 'Color',
+        child: InkWell(
+          key: const Key('color_picker_button'),
+          borderRadius: BorderRadius.circular(18),
+          onTap: onToggleColorPicker,
+          child: Container(
+            width: 32,
+            height: 32,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: isColorPickerOpen
+                  ? colors.primaryContainer
+                  : const Color(0x00000000),
+            ),
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: selectedColor,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: isColorPickerOpen
+                      ? colors.primary
+                      : colors.outlineVariant,
+                  width: isColorPickerOpen ? 2.2 : 1.4,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+
+      SizedBox(width: isVertical ? 0 : 2, height: isVertical ? 2 : 0),
+
+      // Stroke width & opacity trigger
+      Tooltip(
+        message: 'Grosor y opacidad',
+        child: InkWell(
+          key: const Key('stroke_settings_button'),
+          borderRadius: BorderRadius.circular(16),
+          onTap: onToggleStrokeSettings,
+          child: Container(
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              color: isStrokeSettingsOpen
+                  ? colors.primaryContainer
+                  : const Color(0x00000000),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: Center(
+                    child: Container(
+                      width: (4.0 + (strokeWidth * 0.32)).clamp(5.0, 16.0),
+                      height: (4.0 + (strokeWidth * 0.32)).clamp(5.0, 16.0),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color:
+                            (selectedBrush == BrushType.eraser
+                                    ? colors.onSurfaceVariant
+                                    : selectedColor)
+                                .withValues(
+                                  alpha: selectedBrush == BrushType.eraser
+                                      ? 0.65
+                                      : opacity.clamp(0.25, 1.0),
+                                ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (!isVertical) ...<Widget>[
+                  const SizedBox(width: 4),
+                  Text(
+                    '${strokeWidth.round()}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: isStrokeSettingsOpen
+                          ? colors.onPrimaryContainer
+                          : colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+
+      _ToolbarDivider(axis: axis),
+
+      // Undo / Redo / Clear
+      _ToolbarActionButton(
+        buttonKey: const Key('undo_button'),
+        icon: Icons.undo,
+        tooltip: 'Deshacer (toque de 2 dedos)',
+        enabled: canUndo,
+        onTap: onUndo,
+      ),
+      _ToolbarActionButton(
+        buttonKey: const Key('redo_button'),
+        icon: Icons.redo,
+        tooltip: 'Rehacer (toque de 3 dedos)',
+        enabled: canRedo,
+        onTap: onRedo,
+      ),
+      _ToolbarActionButton(
+        buttonKey: const Key('clear_canvas_button'),
+        icon: Icons.delete_outline,
+        tooltip: 'Limpiar lienzo',
+        enabled: hasStrokes,
+        onTap: onClearCanvas,
+      ),
+
+      if (onToggleLayersPanel != null ||
+          onToggleTemplatesPanel != null) ...<Widget>[
+        _ToolbarDivider(axis: axis),
+        if (onToggleLayersPanel != null)
+          _BrushButton(
+            buttonKey: const Key('layers_panel_button'),
+            icon: Icons.layers_outlined,
+            tooltip: 'Capas',
+            isSelected: isLayersPanelOpen,
+            onTap: onToggleLayersPanel!,
+          ),
+        if (onToggleTemplatesPanel != null)
+          _BrushButton(
+            buttonKey: const Key('templates_panel_button'),
+            icon: Icons.grid_on_outlined,
+            tooltip: 'Plantillas',
+            isSelected: isTemplatesPanelOpen,
+            onTap: onToggleTemplatesPanel!,
+          ),
+      ],
+
+      if (onOpenExportDialog != null)
+        _BrushButton(
+          buttonKey: const Key('export_canvas_button'),
+          icon: Icons.ios_share_outlined,
+          tooltip: 'Exportar imagen',
+          isSelected: false,
+          onTap: onOpenExportDialog!,
+        ),
+
+      if (onToggleSyncPanel != null) ...<Widget>[
+        _ToolbarDivider(axis: axis),
+        _SyncStatusChip(
+          sessionInfo: syncSessionInfo,
+          isOpen: isSyncPanelOpen,
+          compact: isVertical,
+          onTap: onToggleSyncPanel!,
+        ),
+      ],
+
+      _ToolbarDivider(axis: axis),
+
+      // Stylus-only palm rejection toggle
+      _StylusOnlyChip(
+        stylusOnly: stylusOnly,
+        compact: isVertical,
+        onTap: onToggleStylusOnly,
+      ),
+
+      if (onToggleZenMode != null) ...<Widget>[
+        SizedBox(width: isVertical ? 0 : 4, height: isVertical ? 4 : 0),
+        _BrushButton(
+          buttonKey: const Key('zen_mode_button'),
+          icon: Icons.fullscreen,
+          tooltip: 'Pantalla limpia (Zen)',
+          isSelected: false,
+          onTap: onToggleZenMode!,
+        ),
+      ],
+    ];
 
     return Material(
       color: colors.surface.withValues(alpha: 0.94),
-      elevation: 4,
-      shadowColor: const Color(0x22000000),
+      elevation: 6,
+      shadowColor: const Color(0x55000000),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
         side: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.7)),
       ),
       clipBehavior: Clip.antiAlias,
       child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            if (onOpenProjectsGallery != null) ...<Widget>[
-              _BrushButton(
-                buttonKey: const Key('projects_gallery_button'),
-                icon: Icons.folder_outlined,
-                tooltip: 'Mis lienzos',
-                isSelected: false,
-                onTap: onOpenProjectsGallery!,
-              ),
-              const _ToolbarDivider(),
-            ],
-            _BrushButton(
-              buttonKey: const Key('brush_pen'),
-              icon: Icons.drive_file_rename_outline,
-              tooltip: BrushType.pen.label,
-              isSelected: selectedBrush == BrushType.pen,
-              onTap: () => onBrushSelected(BrushType.pen),
-            ),
-            _BrushButton(
-              buttonKey: const Key('brush_pencil'),
-              icon: Icons.draw_outlined,
-              tooltip: BrushType.pencil.label,
-              isSelected: selectedBrush == BrushType.pencil,
-              onTap: () => onBrushSelected(BrushType.pencil),
-            ),
-            _BrushButton(
-              buttonKey: const Key('brush_marker'),
-              icon: Icons.brush_outlined,
-              tooltip: BrushType.marker.label,
-              isSelected: selectedBrush == BrushType.marker,
-              onTap: () => onBrushSelected(BrushType.marker),
-            ),
-            _BrushButton(
-              buttonKey: const Key('brush_eraser'),
-              icon: Icons.auto_fix_normal,
-              tooltip: BrushType.eraser.label,
-              isSelected: selectedBrush == BrushType.eraser,
-              onTap: () => onBrushSelected(BrushType.eraser),
-            ),
-
-            const _ToolbarDivider(),
-
-            // Color selector trigger
-            Tooltip(
-              message: 'Color',
-              child: InkWell(
-                key: const Key('color_picker_button'),
-                borderRadius: BorderRadius.circular(18),
-                onTap: onToggleColorPicker,
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: isColorPickerOpen
-                        ? colors.primaryContainer
-                        : const Color(0x00000000),
-                  ),
-                  child: Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: selectedColor,
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: isColorPickerOpen
-                            ? colors.primary
-                            : colors.outlineVariant,
-                        width: isColorPickerOpen ? 2.2 : 1.4,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            const SizedBox(width: 2),
-
-            // Stroke width & opacity trigger
-            Tooltip(
-              message: 'Grosor y opacidad',
-              child: InkWell(
-                key: const Key('stroke_settings_button'),
-                borderRadius: BorderRadius.circular(16),
-                onTap: onToggleStrokeSettings,
-                child: Container(
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(16),
-                    color: isStrokeSettingsOpen
-                        ? colors.primaryContainer
-                        : const Color(0x00000000),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: Center(
-                          child: Container(
-                            width: (4.0 + (strokeWidth * 0.32)).clamp(5.0, 16.0),
-                            height: (4.0 + (strokeWidth * 0.32)).clamp(5.0, 16.0),
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color:
-                                  (selectedBrush == BrushType.eraser
-                                          ? colors.onSurfaceVariant
-                                          : selectedColor)
-                                      .withValues(
-                                        alpha: selectedBrush == BrushType.eraser
-                                            ? 0.65
-                                            : opacity.clamp(0.2, 1.0),
-                                      ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '${strokeWidth.round()}',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: isStrokeSettingsOpen
-                              ? colors.onPrimaryContainer
-                              : colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-
-            const _ToolbarDivider(),
-
-            // Undo / Redo / Clear
-            _ToolbarActionButton(
-              buttonKey: const Key('undo_button'),
-              icon: Icons.undo,
-              tooltip: 'Deshacer',
-              enabled: canUndo,
-              onTap: onUndo,
-            ),
-            _ToolbarActionButton(
-              buttonKey: const Key('redo_button'),
-              icon: Icons.redo,
-              tooltip: 'Rehacer',
-              enabled: canRedo,
-              onTap: onRedo,
-            ),
-            _ToolbarActionButton(
-              buttonKey: const Key('clear_canvas_button'),
-              icon: Icons.delete_outline,
-              tooltip: 'Limpiar lienzo',
-              enabled: hasStrokes,
-              onTap: onClearCanvas,
-            ),
-
-            if (onToggleLayersPanel != null ||
-                onToggleTemplatesPanel != null) ...<Widget>[
-              const _ToolbarDivider(),
-              if (onToggleLayersPanel != null)
-                _BrushButton(
-                  buttonKey: const Key('layers_panel_button'),
-                  icon: Icons.layers_outlined,
-                  tooltip: 'Capas',
-                  isSelected: isLayersPanelOpen,
-                  onTap: onToggleLayersPanel!,
-                ),
-              if (onToggleTemplatesPanel != null)
-                _BrushButton(
-                  buttonKey: const Key('templates_panel_button'),
-                  icon: Icons.grid_on_outlined,
-                  tooltip: 'Plantillas',
-                  isSelected: isTemplatesPanelOpen,
-                  onTap: onToggleTemplatesPanel!,
-                ),
-            ],
-
-            if (onToggleSyncPanel != null) ...<Widget>[
-              const _ToolbarDivider(),
-              _SyncStatusChip(
-                sessionInfo: syncSessionInfo,
-                isOpen: isSyncPanelOpen,
-                onTap: onToggleSyncPanel!,
-              ),
-            ],
-
-            const _ToolbarDivider(),
-
-            // Stylus-only palm rejection toggle
-            _StylusOnlyChip(
-              stylusOnly: stylusOnly,
-              onTap: onToggleStylusOnly,
-            ),
-          ],
+        scrollDirection: axis,
+        padding: EdgeInsets.symmetric(
+          horizontal: isVertical ? 6 : 8,
+          vertical: isVertical ? 8 : 6,
         ),
+        child: isVertical
+            ? Column(mainAxisSize: MainAxisSize.min, children: items)
+            : Row(mainAxisSize: MainAxisSize.min, children: items),
       ),
     );
   }
@@ -364,8 +435,8 @@ class _BrushButton extends StatelessWidget {
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
-          width: 34,
-          height: 34,
+          width: 31,
+          height: 31,
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
@@ -411,8 +482,8 @@ class _ToolbarActionButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(17),
         onTap: enabled ? onTap : null,
         child: SizedBox(
-          width: 34,
-          height: 34,
+          width: 31,
+          height: 31,
           child: Icon(
             icon,
             size: 18,
@@ -427,9 +498,14 @@ class _ToolbarActionButton extends StatelessWidget {
 }
 
 class _StylusOnlyChip extends StatelessWidget {
-  const _StylusOnlyChip({required this.stylusOnly, required this.onTap});
+  const _StylusOnlyChip({
+    required this.stylusOnly,
+    required this.compact,
+    required this.onTap,
+  });
 
   final bool stylusOnly;
+  final bool compact;
   final VoidCallback onTap;
 
   @override
@@ -437,7 +513,7 @@ class _StylusOnlyChip extends StatelessWidget {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final Color bg = stylusOnly
         ? colors.primary
-        : colors.surfaceContainerHighest.withValues(alpha: 0.65);
+        : colors.surfaceContainerHighest.withValues(alpha: 0.7);
     final Color fg = stylusOnly ? colors.onPrimary : colors.onSurfaceVariant;
 
     return Tooltip(
@@ -452,7 +528,10 @@ class _StylusOnlyChip extends StatelessWidget {
           key: const Key('stylus_only_toggle'),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 8 : 10,
+              vertical: 7,
+            ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
@@ -461,15 +540,17 @@ class _StylusOnlyChip extends StatelessWidget {
                   size: 14,
                   color: fg,
                 ),
-                const SizedBox(width: 5),
-                Text(
-                  'Solo lápiz',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
+                if (!compact) ...<Widget>[
+                  const SizedBox(width: 5),
+                  Text(
+                    'Solo lápiz',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -483,11 +564,13 @@ class _SyncStatusChip extends StatelessWidget {
   const _SyncStatusChip({
     required this.sessionInfo,
     required this.isOpen,
+    required this.compact,
     required this.onTap,
   });
 
   final SyncSessionInfo sessionInfo;
   final bool isOpen;
+  final bool compact;
   final VoidCallback onTap;
 
   Color _dotColor() {
@@ -495,7 +578,7 @@ class _SyncStatusChip extends StatelessWidget {
       SyncConnectionState.disconnected => const Color(0xFF94A3B8),
       SyncConnectionState.connecting ||
       SyncConnectionState.reconnecting => const Color(0xFFF59E0B),
-      SyncConnectionState.connected => const Color(0xFF16A34A),
+      SyncConnectionState.connected => const Color(0xFF22C55E),
     };
   }
 
@@ -512,14 +595,17 @@ class _SyncStatusChip extends StatelessWidget {
       child: Material(
         color: isOpen
             ? colors.primaryContainer
-            : colors.surfaceContainerHighest.withValues(alpha: 0.65),
+            : colors.surfaceContainerHighest.withValues(alpha: 0.7),
         shape: const StadiumBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: const Key('sync_session_button'),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 8 : 9,
+              vertical: 7,
+            ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
@@ -531,17 +617,19 @@ class _SyncStatusChip extends StatelessWidget {
                     shape: BoxShape.circle,
                   ),
                 ),
-                const SizedBox(width: 5),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: isOpen
-                        ? colors.onPrimaryContainer
-                        : colors.onSurfaceVariant,
+                if (!compact) ...<Widget>[
+                  const SizedBox(width: 5),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: isOpen
+                          ? colors.onPrimaryContainer
+                          : colors.onSurfaceVariant,
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -552,15 +640,21 @@ class _SyncStatusChip extends StatelessWidget {
 }
 
 class _ToolbarDivider extends StatelessWidget {
-  const _ToolbarDivider();
+  const _ToolbarDivider({required this.axis});
+
+  final Axis axis;
 
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
+    final bool isVertical = axis == Axis.vertical;
     return Container(
-      width: 1,
-      height: 20,
-      margin: const EdgeInsets.symmetric(horizontal: 6),
+      width: isVertical ? 20 : 1,
+      height: isVertical ? 1 : 20,
+      margin: EdgeInsets.symmetric(
+        horizontal: isVertical ? 0 : 4,
+        vertical: isVertical ? 4 : 0,
+      ),
       color: colors.outlineVariant.withValues(alpha: 0.7),
     );
   }

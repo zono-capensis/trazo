@@ -27,6 +27,7 @@ import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/layer_manager.dart';
+import 'committed_picture_cache.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
 import 'reference_image_cache.dart';
@@ -729,6 +730,7 @@ class CommittedStrokesPainter extends CustomPainter {
     this.transformationController,
     this.layerManager,
     this.referenceImageCache,
+    this.pictureCache,
     this.renderer = const StrokeRenderer(),
     this.templateRenderer = const TemplateRenderer(),
   }) : super(
@@ -752,6 +754,10 @@ class CommittedStrokesPainter extends CustomPainter {
 
   /// Optional decoded image cache for reference image template layers.
   final ReferenceImageCache? referenceImageCache;
+
+  /// Optional per-layer `ui.Picture` cache avoiding Bézier re-tessellation on
+  /// 120Hz zoom/pan frames.
+  final CommittedPictureCache? pictureCache;
 
   /// Renderer used to draw each stroke.
   final StrokeRenderer renderer;
@@ -780,6 +786,10 @@ class CommittedStrokesPainter extends CustomPainter {
           .putIfAbsent(stroke.layerId, () => <Stroke>[])
           .add(stroke);
     }
+
+    pictureCache?.pruneUnused(
+      layers.map<String>((DrawingLayer l) => l.id).toSet(),
+    );
 
     final Matrix4 matrix =
         transformationController?.value ?? Matrix4.identity();
@@ -851,8 +861,19 @@ class CommittedStrokesPainter extends CustomPainter {
 
       canvas.save();
       canvas.transform(matrix.storage);
-      for (final Stroke stroke in layerStrokes) {
-        renderer.paintStroke(canvas, stroke);
+      final CommittedPictureCache? cache = pictureCache;
+      if (cache != null) {
+        canvas.drawPicture(
+          cache.getOrRecord(
+            layerId: layer.id,
+            strokes: layerStrokes,
+            renderer: renderer,
+          ),
+        );
+      } else {
+        for (final Stroke stroke in layerStrokes) {
+          renderer.paintStroke(canvas, stroke);
+        }
       }
       canvas.restore();
 
@@ -895,6 +916,7 @@ class CommittedStrokesPainter extends CustomPainter {
         oldDelegate.transformationController != transformationController ||
         oldDelegate.layerManager != layerManager ||
         oldDelegate.referenceImageCache != referenceImageCache ||
+        oldDelegate.pictureCache != pictureCache ||
         oldDelegate.renderer != renderer ||
         oldDelegate.templateRenderer != templateRenderer;
   }
