@@ -1,0 +1,512 @@
+import 'dart:math' as math;
+
+import 'package:flutter/gestures.dart'
+    show
+        PointerCancelEvent,
+        PointerDeviceKind,
+        PointerDownEvent,
+        PointerEvent,
+        PointerMoveEvent,
+        PointerScrollEvent,
+        PointerSignalEvent,
+        PointerUpEvent,
+        kPrimaryButton;
+import 'package:flutter/widgets.dart';
+
+import '../models/stroke.dart';
+import '../models/stroke_point.dart';
+import 'drawing_controller.dart';
+import 'pressure_normalizer.dart';
+import 'stroke_painter.dart';
+
+/// Full-featured local drawing canvas optimized for Android tablets with
+/// active styluses (Samsung S Pen and Lenovo Pen).
+///
+/// Input behavior:
+/// - Captures [PointerDeviceKind.stylus] for ink and
+///   [PointerDeviceKind.invertedStylus] for automatic erasing.
+/// - Implements strict palm rejection when [stylusOnly] is `true`: single-finger
+///   or palm touches never draw or pan.
+/// - Supports smooth two-finger pinch-zoom and pan without smudging the canvas
+///   (and without colliding with active stylus strokes).
+/// - Uses dual [RepaintBoundary] layers so committed strokes stay cached while
+///   the active stroke renders at full display refresh rate.
+class DrawingCanvas extends StatefulWidget {
+  /// Creates a [DrawingCanvas].
+  const DrawingCanvas({
+    super.key,
+    this.controller,
+    this.transformationController,
+    this.pressureNormalizer = const PressureNormalizer(),
+    this.stylusOnly = true,
+    this.authorId = 'local-user',
+    this.strokeColor = const Color(0xFF1A1A1A),
+    this.baseWidth = 3.5,
+    this.backgroundColor = const Color(0xFFFAFAFA),
+    this.minScale = 0.5,
+    this.maxScale = 5.0,
+    this.onStrokeCompleted,
+  }) : assert(baseWidth > 0.0),
+       assert(minScale > 0.0),
+       assert(maxScale >= minScale);
+
+  /// Optional external controller managing committed and active strokes.
+  final DrawingController? controller;
+
+  /// Optional external viewport transform controller for zoom and pan.
+  final TransformationController? transformationController;
+
+  /// Normalizer mapping raw stylus pressure to normalized pressure and widths.
+  final PressureNormalizer pressureNormalizer;
+
+  /// When `true`, only stylus / inverted stylus input can draw (palm rejection).
+  /// When `false`, single-finger touch and mouse can also draw for testing.
+  final bool stylusOnly;
+
+  /// Author identifier attached to every newly created [Stroke].
+  final String authorId;
+
+  /// Default ink color for non-eraser strokes.
+  final Color strokeColor;
+
+  /// Nominal stroke width in logical canvas pixels.
+  final double baseWidth;
+
+  /// Solid background color rendered beneath the stroke layers.
+  final Color backgroundColor;
+
+  /// Minimum allowed viewport zoom scale.
+  final double minScale;
+
+  /// Maximum allowed viewport zoom scale.
+  final double maxScale;
+
+  /// Optional callback invoked whenever a stroke is completed and committed.
+  final ValueChanged<Stroke>? onStrokeCompleted;
+
+  @override
+  State<DrawingCanvas> createState() => _DrawingCanvasState();
+}
+
+class _DrawingCanvasState extends State<DrawingCanvas> {
+  static const double _minScenePointDistanceSquared = 0.25; // 0.5 logical px
+
+  DrawingController? _ownedController;
+  TransformationController? _ownedTransformController;
+
+  DrawingController get _controller => widget.controller ?? _ownedController!;
+  TransformationController get _transformController =>
+      widget.transformationController ?? _ownedTransformController!;
+
+  /// Currently active drawing pointer ID, if a stroke is being recorded.
+  int? _activeDrawingPointerId;
+
+  /// Device kind of [_activeDrawingPointerId].
+  PointerDeviceKind? _activeDrawingPointerKind;
+
+  /// Last normalized pressure recorded for smoothing consecutive stylus samples.
+  double? _lastNormalizedPressure;
+
+  /// Active finger/palm (`PointerDeviceKind.touch`) contacts tracked in
+  /// viewport coordinates for two-finger zoom & pan.
+  final Map<int, Offset> _activeTouchPointers = <int, Offset>{};
+
+  /// The two pointer IDs currently driving a two-finger viewport gesture.
+  List<int>? _viewportGesturePointerIds;
+
+  /// Previous midpoint between the two viewport gesture fingers.
+  Offset? _previousFocalPoint;
+
+  /// Previous Euclidean distance between the two viewport gesture fingers.
+  double? _previousSpan;
+
+  late StrokeRenderer _strokeRenderer;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.controller == null) {
+      _ownedController = DrawingController();
+    }
+    if (widget.transformationController == null) {
+      _ownedTransformController = TransformationController();
+    }
+    _strokeRenderer = StrokeRenderer(
+      pressureNormalizer: widget.pressureNormalizer,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant DrawingCanvas oldWidget) {
+    super.didUpdateWidget(oldWidget);
+
+    if (oldWidget.controller != widget.controller) {
+      if (oldWidget.controller == null) {
+        _ownedController?.dispose();
+        _ownedController = null;
+      }
+      if (widget.controller == null) {
+        _ownedController = DrawingController();
+      }
+      _resetDrawingPointer();
+    }
+
+    if (oldWidget.transformationController != widget.transformationController) {
+      if (oldWidget.transformationController == null) {
+        _ownedTransformController?.dispose();
+        _ownedTransformController = null;
+      }
+      if (widget.transformationController == null) {
+        _ownedTransformController = TransformationController();
+      }
+      _endViewportGesture();
+    }
+
+    if (oldWidget.pressureNormalizer != widget.pressureNormalizer) {
+      _strokeRenderer = StrokeRenderer(
+        pressureNormalizer: widget.pressureNormalizer,
+      );
+    }
+
+    // If stylus-only mode is turned on while a non-stylus stroke is in flight,
+    // immediately cancel it so touch/mouse cannot leave marks.
+    if (!oldWidget.stylusOnly &&
+        widget.stylusOnly &&
+        _activeDrawingPointerKind != null &&
+        !PressureNormalizer.isStylusKind(_activeDrawingPointerKind!)) {
+      _controller.cancelActiveStroke();
+      _resetDrawingPointer();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ownedController?.dispose();
+    _ownedTransformController?.dispose();
+    super.dispose();
+  }
+
+  void _resetDrawingPointer() {
+    _activeDrawingPointerId = null;
+    _activeDrawingPointerKind = null;
+    _lastNormalizedPressure = null;
+  }
+
+  void _endViewportGesture() {
+    _viewportGesturePointerIds = null;
+    _previousFocalPoint = null;
+    _previousSpan = null;
+  }
+
+  void _beginViewportGestureIfReady() {
+    if (_activeDrawingPointerId != null || _activeTouchPointers.length < 2) {
+      return;
+    }
+    final List<int> ids = _activeTouchPointers.keys.take(2).toList();
+    final Offset p0 = _activeTouchPointers[ids[0]]!;
+    final Offset p1 = _activeTouchPointers[ids[1]]!;
+    _viewportGesturePointerIds = ids;
+    _previousFocalPoint = Offset((p0.dx + p1.dx) * 0.5, (p0.dy + p1.dy) * 0.5);
+    _previousSpan = (p1 - p0).distance;
+  }
+
+  bool _canPointerKindDraw(PointerDownEvent event) {
+    if (PressureNormalizer.isStylusKind(event.kind)) {
+      return true;
+    }
+    if (widget.stylusOnly) {
+      return false;
+    }
+    if (event.kind == PointerDeviceKind.touch) {
+      return true;
+    }
+    if (event.kind == PointerDeviceKind.mouse ||
+        event.kind == PointerDeviceKind.trackpad ||
+        event.kind == PointerDeviceKind.unknown) {
+      return event.buttons == 0 || (event.buttons & kPrimaryButton) != 0;
+    }
+    return false;
+  }
+
+  StrokePoint _createStrokePoint(PointerEvent event) {
+    final Offset scenePosition = _transformController.toScene(
+      event.localPosition,
+    );
+    final double normalizedPressure = widget.pressureNormalizer
+        .normalizeFromEvent(
+          event,
+          previousPressure: _lastNormalizedPressure,
+        );
+    _lastNormalizedPressure = normalizedPressure;
+
+    final double tilt = event.tilt.isFinite ? event.tilt : 0.0;
+    return StrokePoint(
+      x: scenePosition.dx,
+      y: scenePosition.dy,
+      pressure: normalizedPressure,
+      tilt: tilt,
+      timestamp: DateTime.now().microsecondsSinceEpoch,
+    );
+  }
+
+  void _startDrawingWithEvent(PointerDownEvent event) {
+    _endViewportGesture();
+    _activeDrawingPointerId = event.pointer;
+    _activeDrawingPointerKind = event.kind;
+    _lastNormalizedPressure = null;
+
+    final bool isEraser = event.kind == PointerDeviceKind.invertedStylus;
+    final StrokePoint initialPoint = _createStrokePoint(event);
+    _controller.startStroke(
+      authorId: widget.authorId,
+      color: widget.strokeColor,
+      baseWidth: widget.baseWidth,
+      isEraser: isEraser,
+      initialPoint: initialPoint,
+    );
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    final bool isStylus = PressureNormalizer.isStylusKind(event.kind);
+
+    if (isStylus) {
+      // Stylus always has top priority: if a non-stylus stroke was somehow
+      // active, discard it; otherwise start a stylus stroke immediately.
+      if (_activeDrawingPointerId != null &&
+          _activeDrawingPointerKind != null &&
+          !PressureNormalizer.isStylusKind(_activeDrawingPointerKind!)) {
+        _controller.cancelActiveStroke();
+        _resetDrawingPointer();
+      }
+      if (_activeDrawingPointerId == null) {
+        _startDrawingWithEvent(event);
+      }
+      return;
+    }
+
+    if (event.kind == PointerDeviceKind.touch) {
+      _activeTouchPointers[event.pointer] = event.localPosition;
+
+      // Strict palm rejection: when stylusOnly is enabled, touches NEVER draw.
+      if (widget.stylusOnly) {
+        if (_activeTouchPointers.length == 2 &&
+            _activeDrawingPointerId == null) {
+          _beginViewportGestureIfReady();
+        }
+        return;
+      }
+
+      // Non-stylus-only mode: 1 finger draws, 2 fingers smoothly zoom/pan
+      // without smudging the canvas.
+      if (_activeTouchPointers.length == 1 && _activeDrawingPointerId == null) {
+        _startDrawingWithEvent(event);
+      } else if (_activeTouchPointers.length >= 2) {
+        if (_activeDrawingPointerKind == PointerDeviceKind.touch) {
+          _controller.cancelActiveStroke();
+          _resetDrawingPointer();
+        }
+        if (_viewportGesturePointerIds == null) {
+          _beginViewportGestureIfReady();
+        }
+      }
+      return;
+    }
+
+    // Mouse / trackpad fallback when stylusOnly is disabled.
+    if (_activeDrawingPointerId == null && _canPointerKindDraw(event)) {
+      _startDrawingWithEvent(event);
+    }
+  }
+
+  void _handlePointerMove(PointerMoveEvent event) {
+    if (event.pointer == _activeDrawingPointerId) {
+      final ActiveStrokeState? active = _controller.activeStrokeState;
+      if (active == null) {
+        return;
+      }
+      final Offset nextScenePos = _transformController.toScene(
+        event.localPosition,
+      );
+      final Offset prevScenePos = active.lastPoint.offset;
+      if ((nextScenePos - prevScenePos).distanceSquared <
+          _minScenePointDistanceSquared) {
+        return;
+      }
+      _controller.appendPoint(_createStrokePoint(event));
+      return;
+    }
+
+    if (event.kind == PointerDeviceKind.touch &&
+        _activeTouchPointers.containsKey(event.pointer)) {
+      _activeTouchPointers[event.pointer] = event.localPosition;
+
+      // Never pan/zoom while a stylus stroke is actively drawing (palm resting).
+      if (_activeDrawingPointerId != null) {
+        return;
+      }
+
+      if (_viewportGesturePointerIds == null &&
+          _activeTouchPointers.length >= 2) {
+        _beginViewportGestureIfReady();
+        return;
+      }
+
+      final List<int>? ids = _viewportGesturePointerIds;
+      if (ids == null || ids.length < 2) {
+        return;
+      }
+      final Offset? p0 = _activeTouchPointers[ids[0]];
+      final Offset? p1 = _activeTouchPointers[ids[1]];
+      if (p0 == null || p1 == null) {
+        _endViewportGesture();
+        return;
+      }
+
+      final Offset newFocal = Offset((p0.dx + p1.dx) * 0.5, (p0.dy + p1.dy) * 0.5);
+      final double newSpan = (p1 - p0).distance;
+      final Offset? prevFocal = _previousFocalPoint;
+      final double? prevSpan = _previousSpan;
+
+      if (prevFocal != null && prevSpan != null) {
+        final double rawScaleFactor = (prevSpan > 1.0 && newSpan > 1.0)
+            ? (newSpan / prevSpan)
+            : 1.0;
+        _applyViewportDelta(
+          previousFocal: prevFocal,
+          currentFocal: newFocal,
+          scaleFactor: rawScaleFactor,
+        );
+      }
+
+      _previousFocalPoint = newFocal;
+      _previousSpan = newSpan;
+    }
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    if (event.pointer == _activeDrawingPointerId) {
+      final ActiveStrokeState? active = _controller.activeStrokeState;
+      if (active != null) {
+        final Offset endScenePos = _transformController.toScene(
+          event.localPosition,
+        );
+        if ((endScenePos - active.lastPoint.offset).distanceSquared >=
+            _minScenePointDistanceSquared) {
+          _controller.appendPoint(_createStrokePoint(event));
+        }
+      }
+      final Stroke? committed = _controller.endStroke();
+      _resetDrawingPointer();
+      if (committed != null) {
+        widget.onStrokeCompleted?.call(committed);
+      }
+    }
+
+    if (_activeTouchPointers.remove(event.pointer) != null) {
+      if (_activeTouchPointers.length < 2) {
+        _endViewportGesture();
+      } else if (_viewportGesturePointerIds != null &&
+          _viewportGesturePointerIds!.contains(event.pointer)) {
+        _endViewportGesture();
+        _beginViewportGestureIfReady();
+      }
+    }
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    // Discard cancelled strokes (e.g., OS-level palm rejection cancelling an
+    // accidental palm contact).
+    if (event.pointer == _activeDrawingPointerId) {
+      _controller.cancelActiveStroke();
+      _resetDrawingPointer();
+    }
+
+    if (_activeTouchPointers.remove(event.pointer) != null) {
+      if (_activeTouchPointers.length < 2) {
+        _endViewportGesture();
+      } else if (_viewportGesturePointerIds != null &&
+          _viewportGesturePointerIds!.contains(event.pointer)) {
+        _endViewportGesture();
+        _beginViewportGestureIfReady();
+      }
+    }
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (event is PointerScrollEvent && _activeDrawingPointerId == null) {
+      final double scaleFactor = math.exp(-event.scrollDelta.dy / 300.0);
+      _applyViewportDelta(
+        previousFocal: event.localPosition,
+        currentFocal: event.localPosition,
+        scaleFactor: scaleFactor,
+      );
+    }
+  }
+
+  void _applyViewportDelta({
+    required Offset previousFocal,
+    required Offset currentFocal,
+    required double scaleFactor,
+  }) {
+    final Matrix4 currentMatrix = _transformController.value;
+    final double currentScale = currentMatrix.getMaxScaleOnAxis();
+    final double targetScale = (currentScale * scaleFactor).clamp(
+      widget.minScale,
+      widget.maxScale,
+    );
+    final double appliedScale = targetScale / currentScale;
+
+    // Compose: T(currentFocal) * S(appliedScale) * T(-previousFocal) * currentMatrix
+    final Matrix4 delta = Matrix4.identity()
+      ..translateByDouble(currentFocal.dx, currentFocal.dy, 0.0, 1.0)
+      ..scaleByDouble(appliedScale, appliedScale, 1.0, 1.0)
+      ..translateByDouble(-previousFocal.dx, -previousFocal.dy, 0.0, 1.0);
+
+    _transformController.value = delta.multiplied(currentMatrix);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: widget.backgroundColor,
+      child: ClipRect(
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: _handlePointerDown,
+          onPointerMove: _handlePointerMove,
+          onPointerUp: _handlePointerUp,
+          onPointerCancel: _handlePointerCancel,
+          onPointerSignal: _handlePointerSignal,
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              RepaintBoundary(
+                child: CustomPaint(
+                  isComplex: true,
+                  willChange: false,
+                  painter: CommittedStrokesPainter(
+                    controller: _controller,
+                    transformationController: _transformController,
+                    renderer: _strokeRenderer,
+                  ),
+                ),
+              ),
+              RepaintBoundary(
+                child: CustomPaint(
+                  isComplex: false,
+                  willChange: true,
+                  painter: ActiveStrokePainter(
+                    controller: _controller,
+                    backgroundColor: widget.backgroundColor,
+                    transformationController: _transformController,
+                    renderer: _strokeRenderer,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

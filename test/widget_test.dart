@@ -1,30 +1,186 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-
-import 'package:duo_canvas/main.dart';
+import 'package:trazo/canvas/canvas.dart';
+import 'package:trazo/main.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  group('TrazoApp minimalist UI', () {
+    testWidgets('renders fullscreen canvas and toggles Solo lápiz mode', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(const TrazoApp());
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+      expect(find.byType(DrawingCanvas), findsOneWidget);
+      expect(find.text('Solo lápiz'), findsOneWidget);
+      expect(find.byIcon(Icons.edit), findsOneWidget);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+      await tester.tap(find.byKey(const Key('stylus_only_toggle')));
+      await tester.pump();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+      expect(find.byIcon(Icons.touch_app), findsOneWidget);
+    });
+  });
+
+  group('DrawingCanvas input & palm rejection', () {
+    testWidgets('rejects finger/palm touches in stylus-only mode', (
+      WidgetTester tester,
+    ) async {
+      final DrawingController controller = DrawingController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DrawingCanvas(
+              controller: controller,
+              stylusOnly: true,
+            ),
+          ),
+        ),
+      );
+
+      final TestGesture finger = await tester.startGesture(
+        const Offset(100, 100),
+        kind: PointerDeviceKind.touch,
+      );
+      await finger.moveTo(const Offset(200, 150));
+      await finger.up();
+      await tester.pump();
+
+      expect(controller.strokes, isEmpty);
+      expect(controller.hasActiveStroke, isFalse);
+    });
+
+    testWidgets(
+      'captures stylus ink and invertedStylus automatic eraser strokes',
+      (WidgetTester tester) async {
+        final DrawingController controller = DrawingController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: controller,
+                stylusOnly: true,
+                authorId: 'spen-user',
+              ),
+            ),
+          ),
+        );
+
+        // Draw with stylus.
+        final TestGesture stylus = await tester.startGesture(
+          const Offset(50, 50),
+          kind: PointerDeviceKind.stylus,
+        );
+        await stylus.moveTo(const Offset(100, 80));
+        await stylus.moveTo(const Offset(160, 110));
+        await stylus.up();
+        await tester.pump();
+
+        expect(controller.strokes, hasLength(1));
+        expect(controller.strokes.first.isEraser, isFalse);
+        expect(controller.strokes.first.authorId, equals('spen-user'));
+        expect(controller.strokes.first.points.length, greaterThanOrEqualTo(3));
+
+        // Erase automatically with invertedStylus.
+        final TestGesture eraser = await tester.startGesture(
+          const Offset(80, 70),
+          kind: PointerDeviceKind.invertedStylus,
+        );
+        await eraser.moveTo(const Offset(120, 90));
+        await eraser.up();
+        await tester.pump();
+
+        expect(controller.strokes, hasLength(2));
+        expect(controller.strokes.last.isEraser, isTrue);
+      },
+    );
+
+    testWidgets('supports two-finger zoom and pan without leaving strokes', (
+      WidgetTester tester,
+    ) async {
+      final DrawingController controller = DrawingController();
+      final TransformationController transform = TransformationController();
+      addTearDown(controller.dispose);
+      addTearDown(transform.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DrawingCanvas(
+              controller: controller,
+              transformationController: transform,
+              stylusOnly: true,
+            ),
+          ),
+        ),
+      );
+
+      final TestGesture finger1 = await tester.startGesture(
+        const Offset(200, 200),
+        kind: PointerDeviceKind.touch,
+      );
+      final TestGesture finger2 = await tester.startGesture(
+        const Offset(300, 200),
+        kind: PointerDeviceKind.touch,
+      );
+
+      // Pinch outward (2x span) and pan right by 50px.
+      await finger1.moveTo(const Offset(200, 200));
+      await finger2.moveTo(const Offset(400, 200));
+      await finger1.up();
+      await finger2.up();
+      await tester.pump();
+
+      expect(controller.strokes, isEmpty);
+      expect(transform.value.getMaxScaleOnAxis(), closeTo(2.0, 0.05));
+    });
+
+    testWidgets(
+      'cancels tentative touch stroke when second finger begins zoom/pan',
+      (WidgetTester tester) async {
+        final DrawingController controller = DrawingController();
+        final TransformationController transform = TransformationController();
+        addTearDown(controller.dispose);
+        addTearDown(transform.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: controller,
+                transformationController: transform,
+                stylusOnly: false,
+              ),
+            ),
+          ),
+        );
+
+        final TestGesture finger1 = await tester.startGesture(
+          const Offset(200, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        expect(controller.hasActiveStroke, isTrue);
+
+        // Second finger lands -> active touch stroke must be discarded cleanly.
+        final TestGesture finger2 = await tester.startGesture(
+          const Offset(300, 200),
+          kind: PointerDeviceKind.touch,
+        );
+        expect(controller.hasActiveStroke, isFalse);
+
+        await finger2.moveTo(const Offset(350, 200));
+        await finger1.up();
+        await finger2.up();
+        await tester.pump();
+
+        expect(controller.strokes, isEmpty);
+        expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.2));
+      },
+    );
   });
 }
