@@ -32,6 +32,7 @@ class FloatingToolbar extends StatelessWidget {
     this.onToggleLayersPanel,
     this.onToggleTemplatesPanel,
     this.onToggleSyncPanel,
+    this.onOpenProjectsGallery,
     required this.onUndo,
     required this.onRedo,
     required this.onClearCanvas,
@@ -98,6 +99,9 @@ class FloatingToolbar extends StatelessWidget {
   /// Called when the session/connect button is tapped.
   final VoidCallback? onToggleSyncPanel;
 
+  /// Called when the projects gallery button is tapped.
+  final VoidCallback? onOpenProjectsGallery;
+
   /// Called when the undo button is tapped.
   final VoidCallback onUndo;
 
@@ -129,6 +133,16 @@ class FloatingToolbar extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
+            if (onOpenProjectsGallery != null) ...<Widget>[
+              _BrushButton(
+                buttonKey: const Key('projects_gallery_button'),
+                icon: Icons.folder_outlined,
+                tooltip: 'Mis lienzos',
+                isSelected: false,
+                onTap: onOpenProjectsGallery!,
+              ),
+              const _ToolbarDivider(),
+            ],
             _BrushButton(
               buttonKey: const Key('brush_pen'),
               icon: Icons.drive_file_rename_outline,

@@ -6,6 +6,7 @@ import 'package:trazo/canvas/canvas.dart';
 import 'package:trazo/main.dart';
 import 'package:trazo/models/models.dart';
 import 'package:trazo/state/state.dart';
+import 'package:trazo/storage/storage.dart';
 import 'package:trazo/sync/sync.dart';
 import 'package:trazo/widgets/widgets.dart';
 
@@ -27,6 +28,7 @@ void main() {
       expect(find.byKey(const Key('undo_button')), findsOneWidget);
       expect(find.byKey(const Key('redo_button')), findsOneWidget);
       expect(find.byKey(const Key('clear_canvas_button')), findsOneWidget);
+      expect(find.byKey(const Key('projects_gallery_button')), findsOneWidget);
       expect(find.byKey(const Key('layers_panel_button')), findsOneWidget);
       expect(find.byKey(const Key('templates_panel_button')), findsOneWidget);
       expect(find.byKey(const Key('sync_session_button')), findsOneWidget);
@@ -286,6 +288,93 @@ void main() {
         await tester.tap(find.byKey(const Key('disconnect_room_button')));
         await tester.pumpAndSettle();
         expect(find.text('Desconectado'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'manages local projects via ProjectsGalleryDialog (create, open, rename, delete)',
+      (WidgetTester tester) async {
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        addTearDown(offlineQueue.dispose);
+
+        await tester.pumpWidget(
+          TrazoApp(
+            canvasRepository: repository,
+            offlineSyncQueue: offlineQueue,
+            autoSaveDebounce: const Duration(milliseconds: 30),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        DrawingCanvas canvasWidget() =>
+            tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+        // Draw a stroke on initial project ("Lienzo 1").
+        final TestGesture stylus = await tester.startGesture(
+          const Offset(200, 320),
+          kind: PointerDeviceKind.stylus,
+        );
+        await stylus.moveTo(const Offset(300, 350));
+        await stylus.up();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+
+        // Open gallery -> shows "Lienzo 1" with "1 trazo".
+        await tester.tap(find.byKey(const Key('projects_gallery_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ProjectsGalleryDialog), findsOneWidget);
+        expect(find.text('Lienzo 1'), findsOneWidget);
+        expect(find.textContaining('1 trazo'), findsOneWidget);
+
+        final List<CanvasDocumentSummary> docsAfterFirst = await repository
+            .listDocuments();
+        final String firstId = docsAfterFirst.first.id;
+
+        // Create a second blank canvas -> canvas becomes empty.
+        await tester.tap(find.byKey(const Key('create_project_button')));
+        await tester.pumpAndSettle();
+        expect(canvasWidget().controller!.strokes, isEmpty);
+
+        // Re-open gallery, rename second canvas, then switch back to first.
+        await tester.tap(find.byKey(const Key('projects_gallery_button')));
+        await tester.pumpAndSettle();
+
+        final List<CanvasDocumentSummary> docsAfterSecond = await repository
+            .listDocuments();
+        expect(docsAfterSecond, hasLength(2));
+        final String secondId = docsAfterSecond
+            .firstWhere((CanvasDocumentSummary d) => d.id != firstId)
+            .id;
+
+        await tester.tap(find.byKey(Key('rename_project_$secondId')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('rename_project_input')),
+          'Retrato final',
+        );
+        await tester.tap(find.byKey(const Key('confirm_rename_project_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('Retrato final'), findsOneWidget);
+
+        // Open first canvas -> stroke is restored!
+        await tester.tap(find.byKey(Key('project_item_$firstId')));
+        await tester.pumpAndSettle();
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+
+        // Open gallery and delete the second canvas with confirmation.
+        await tester.tap(find.byKey(const Key('projects_gallery_button')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(Key('delete_project_$secondId')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('confirm_delete_project_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Retrato final'), findsNothing);
+        expect(await repository.listDocuments(), hasLength(1));
       },
     );
   });

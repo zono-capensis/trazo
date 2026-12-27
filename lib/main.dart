@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'canvas/canvas.dart';
 import 'models/models.dart';
 import 'state/state.dart';
+import 'storage/storage.dart';
 import 'sync/sync.dart';
 import 'widgets/widgets.dart';
 
@@ -27,6 +28,9 @@ class TrazoApp extends StatelessWidget {
     super.key,
     this.onPickReferenceImage,
     this.syncService,
+    this.canvasRepository,
+    this.offlineSyncQueue,
+    this.autoSaveDebounce = const Duration(seconds: 2),
     this.localAuthorId = 'local-user',
   });
 
@@ -35,6 +39,15 @@ class TrazoApp extends StatelessWidget {
 
   /// Optional injected [SyncService] (defaults to [WebSocketSyncService]).
   final SyncService? syncService;
+
+  /// Optional injected [CanvasRepository] (defaults to [FileCanvasRepository]).
+  final CanvasRepository? canvasRepository;
+
+  /// Optional injected [OfflineSyncQueue] (defaults to persistent file store).
+  final OfflineSyncQueue? offlineSyncQueue;
+
+  /// Quiet period before debounced auto-save persists changes to disk.
+  final Duration autoSaveDebounce;
 
   /// Author identifier assigned to locally drawn strokes and sync messages.
   final String localAuthorId;
@@ -55,6 +68,9 @@ class TrazoApp extends StatelessWidget {
         localAuthorId: localAuthorId,
         onPickReferenceImage: onPickReferenceImage,
         syncService: syncService,
+        canvasRepository: canvasRepository,
+        offlineSyncQueue: offlineSyncQueue,
+        autoSaveDebounce: autoSaveDebounce,
       ),
     );
   }
@@ -70,7 +86,7 @@ enum _ActivePopover {
 }
 
 /// Fullscreen drawing screen hosting [DrawingCanvas], layered rendering,
-/// templates, real-time sync cursors, and a compact floating toolbar.
+/// templates, real-time sync cursors, local persistence, and a floating toolbar.
 class CanvasScreen extends StatefulWidget {
   /// Creates a [CanvasScreen].
   const CanvasScreen({
@@ -78,6 +94,9 @@ class CanvasScreen extends StatefulWidget {
     this.localAuthorId = 'local-user',
     this.onPickReferenceImage,
     this.syncService,
+    this.canvasRepository,
+    this.offlineSyncQueue,
+    this.autoSaveDebounce = const Duration(seconds: 2),
   });
 
   /// Author identifier assigned to locally drawn strokes and undo/redo stacks.
@@ -88,6 +107,15 @@ class CanvasScreen extends StatefulWidget {
 
   /// Optional injected [SyncService] transport (defaults to WebSockets).
   final SyncService? syncService;
+
+  /// Optional injected [CanvasRepository] (defaults to local JSON files).
+  final CanvasRepository? canvasRepository;
+
+  /// Optional injected persistent [OfflineSyncQueue].
+  final OfflineSyncQueue? offlineSyncQueue;
+
+  /// Quiet period before debounced auto-save persists changes.
+  final Duration autoSaveDebounce;
 
   @override
   State<CanvasScreen> createState() => _CanvasScreenState();
@@ -103,9 +131,17 @@ class _CanvasScreenState extends State<CanvasScreen> {
       TransformationController();
   final ImagePicker _imagePicker = ImagePicker();
 
+  late final CanvasRepository _repository;
+  late final AutoSaveController _autoSaveController;
+  late final bool _ownsOfflineQueue;
+  late final OfflineSyncQueue _offlineQueue;
   late final bool _ownsSyncService;
   late final SyncService _syncService;
   late final CanvasSyncCoordinator _syncCoordinator;
+
+  late String _currentDocumentId;
+  late String _currentDocumentTitle;
+  late DateTime _currentDocumentCreatedAt;
 
   _ActivePopover _activePopover = _ActivePopover.none;
   String? _blockedNoticeMessage;
@@ -114,26 +150,107 @@ class _CanvasScreenState extends State<CanvasScreen> {
   @override
   void initState() {
     super.initState();
+    final CanvasDocument initialDoc = CanvasDocument.createEmpty(
+      title: 'Lienzo 1',
+    );
+    _currentDocumentId = initialDoc.id;
+    _currentDocumentTitle = initialDoc.title;
+    _currentDocumentCreatedAt = initialDoc.createdAt;
+
     _drawingHistory = DrawingHistory(defaultAuthorId: widget.localAuthorId);
     _drawingController = DrawingController(history: _drawingHistory);
+
+    _repository = widget.canvasRepository ?? FileCanvasRepository();
+    _autoSaveController = AutoSaveController(
+      repository: _repository,
+      snapshotBuilder: _buildDocumentSnapshot,
+      debounceDuration: widget.autoSaveDebounce,
+    );
+
+    _ownsOfflineQueue = widget.offlineSyncQueue == null;
+    _offlineQueue =
+        widget.offlineSyncQueue ??
+        OfflineSyncQueue(store: FileOfflineQueueStore());
 
     _ownsSyncService = widget.syncService == null;
     _syncService =
         widget.syncService ??
         WebSocketSyncService(localAuthorId: widget.localAuthorId);
+
     _syncCoordinator = CanvasSyncCoordinator(
       syncService: _syncService,
       drawingController: _drawingController,
       layerManager: _layerManager,
+      offlineQueue: _offlineQueue,
       localDisplayName: 'Tablet',
       localCursorColor: _toolController.color,
     );
+
+    _initializePersistence();
+  }
+
+  Future<void> _initializePersistence() async {
+    try {
+      await _offlineQueue.load();
+      final List<CanvasDocumentSummary> existing = await _repository
+          .listDocuments();
+      if (!mounted) {
+        return;
+      }
+      if (existing.isNotEmpty &&
+          !_autoSaveController.hasPendingChanges &&
+          !_drawingHistory.hasStrokes) {
+        final CanvasDocument? latest = await _repository.loadDocument(
+          existing.first.id,
+        );
+        if (latest != null && mounted && !_drawingHistory.hasStrokes) {
+          _applyLoadedDocument(latest);
+        }
+      } else if (existing.isEmpty) {
+        await _repository.saveDocument(_buildDocumentSnapshot());
+      }
+    } catch (_) {
+      // Storage bootstrap should never crash the drawing surface (e.g. in tests
+      // without platform channel bindings for path_provider).
+    }
+  }
+
+  CanvasDocument _buildDocumentSnapshot() {
+    return CanvasDocument(
+      id: _currentDocumentId,
+      title: _currentDocumentTitle,
+      createdAt: _currentDocumentCreatedAt,
+      updatedAt: DateTime.now().toUtc(),
+      layers: _layerManager.layers,
+      strokes: _drawingHistory.strokes,
+    );
+  }
+
+  void _applyLoadedDocument(CanvasDocument document) {
+    _autoSaveController.markClean();
+    _currentDocumentId = document.id;
+    _currentDocumentTitle = document.title;
+    _currentDocumentCreatedAt = document.createdAt;
+    _layerManager.loadLayers(document.layers);
+    _drawingHistory.replaceAllStrokes(document.strokes);
+    _transformationController.value = Matrix4.identity();
+
+    for (final DrawingLayer layer in document.layers) {
+      final String? refPath = layer.template?.imagePath;
+      if (refPath != null && refPath.isNotEmpty) {
+        _referenceImageCache.preload(refPath);
+      }
+    }
   }
 
   @override
   void dispose() {
     _blockedNoticeTimer?.cancel();
+    _autoSaveController.dispose();
     _syncCoordinator.dispose();
+    if (_ownsOfflineQueue) {
+      _offlineQueue.dispose();
+    }
     if (_ownsSyncService) {
       _syncService.dispose();
     }
@@ -179,6 +296,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       _toolController.recordUsedColor(stroke.color);
     }
     _syncCoordinator.notifyLocalStrokeEnd(stroke);
+    _autoSaveController.scheduleSave();
   }
 
   void _handleLocalUndo() {
@@ -188,6 +306,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         authorId: widget.localAuthorId,
         strokeId: undone.id,
       );
+      _autoSaveController.scheduleSave();
     }
   }
 
@@ -198,6 +317,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         authorId: widget.localAuthorId,
         strokeId: redone.id,
       );
+      _autoSaveController.scheduleSave();
     }
   }
 
@@ -223,6 +343,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         action: LayerUpdateAction.delete,
         layerId: layerId,
       );
+      _autoSaveController.scheduleSave();
     }
   }
 
@@ -238,6 +359,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       layerId: layerId,
       layers: layers,
     );
+    _autoSaveController.scheduleSave();
   }
 
   Future<void> _handleImportReferenceImage() async {
@@ -265,7 +387,100 @@ class _CanvasScreenState extends State<CanvasScreen> {
       action: LayerUpdateAction.create,
       layer: created,
     );
+    _autoSaveController.scheduleSave();
     await _referenceImageCache.preload(pickedPath);
+  }
+
+  Future<void> _openProjectsGallery() async {
+    _closePopovers();
+    await _autoSaveController.flushNow();
+    try {
+      await _repository.saveDocument(_buildDocumentSnapshot());
+    } catch (_) {
+      // Continue opening gallery cleanly even if initial save is unavailable.
+    }
+    if (!mounted) {
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return ProjectsGalleryDialog(
+          repository: _repository,
+          activeDocumentId: _currentDocumentId,
+          onCreateNew: _createNewProject,
+          onOpenDocument: _openProjectById,
+          onDocumentRenamed: (String id, String newTitle) {
+            if (id == _currentDocumentId) {
+              setState(() {
+                _currentDocumentTitle = newTitle;
+              });
+            }
+          },
+          onDocumentDeleted: _handleProjectDeleted,
+        );
+      },
+    );
+  }
+
+  Future<void> _createNewProject() async {
+    await _autoSaveController.flushNow();
+    final List<CanvasDocumentSummary> existing = await _repository
+        .listDocuments();
+    final CanvasDocument created = CanvasDocument.createEmpty(
+      title: 'Lienzo ${existing.length + 1}',
+    );
+    await _repository.saveDocument(created);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _applyLoadedDocument(created);
+    });
+  }
+
+  Future<void> _openProjectById(String documentId) async {
+    if (documentId == _currentDocumentId) {
+      return;
+    }
+    await _autoSaveController.flushNow();
+    final CanvasDocument? loaded = await _repository.loadDocument(documentId);
+    if (loaded == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _applyLoadedDocument(loaded);
+    });
+  }
+
+  Future<void> _handleProjectDeleted(String deletedId) async {
+    if (deletedId != _currentDocumentId) {
+      return;
+    }
+    final List<CanvasDocumentSummary> remaining = await _repository
+        .listDocuments();
+    if (!mounted) {
+      return;
+    }
+    if (remaining.isNotEmpty) {
+      final CanvasDocument? next = await _repository.loadDocument(
+        remaining.first.id,
+      );
+      if (next != null && mounted) {
+        setState(() {
+          _applyLoadedDocument(next);
+        });
+        return;
+      }
+    }
+    final CanvasDocument fresh = CanvasDocument.createEmpty(title: 'Lienzo 1');
+    await _repository.saveDocument(fresh);
+    if (mounted) {
+      setState(() {
+        _applyLoadedDocument(fresh);
+      });
+    }
   }
 
   Future<void> _confirmClearCanvas() async {
@@ -300,6 +515,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     if (confirmed == true && mounted) {
       _drawingController.clear();
       _syncCoordinator.broadcastFullState();
+      _autoSaveController.scheduleSave();
     }
   }
 
@@ -315,6 +531,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
           _drawingHistory,
           _layerManager,
           _syncCoordinator,
+          _autoSaveController,
         ]),
         builder: (BuildContext context, _) {
           return Stack(
@@ -394,6 +611,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                           isSyncPanelOpen:
                               _activePopover == _ActivePopover.syncSession,
                           syncSessionInfo: _syncCoordinator.sessionInfo,
+                          onOpenProjectsGallery: _openProjectsGallery,
                           onBrushSelected: _handleBrushSelected,
                           onToggleColorPicker: () =>
                               _togglePopover(_ActivePopover.colorPicker),

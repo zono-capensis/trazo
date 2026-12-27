@@ -8,6 +8,7 @@ import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/layer_manager.dart';
+import 'offline_sync_queue.dart';
 import 'stroke_delta_batcher.dart';
 import 'sync_message.dart';
 import 'sync_service.dart';
@@ -27,18 +28,22 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     required this.syncService,
     required this.drawingController,
     required this.layerManager,
+    OfflineSyncQueue? offlineQueue,
+    this.queueEventsWhenOffline = true,
     String localDisplayName = 'Tablet',
     Color localCursorColor = const Color(0xFF2563EB),
     Duration deltaFlushInterval = const Duration(milliseconds: 24),
     this.cursorThrottleInterval = const Duration(milliseconds: 32),
     this.cursorExpiryDuration = const Duration(seconds: 4),
-  }) {
+  }) : _ownsOfflineQueue = offlineQueue == null,
+       _offlineQueue = offlineQueue ?? OfflineSyncQueue() {
     _localDisplayName = localDisplayName;
     _localCursorColor = localCursorColor;
     _deltaBatcher = StrokeDeltaBatcher(
       flushInterval: deltaFlushInterval,
       onFlush: _sendPointsDelta,
     );
+    _offlineQueue.addListener(_onOfflineQueueChanged);
     _sessionSub = syncService.sessionStream.listen(_handleSessionChanged);
     _messageSub = syncService.incomingMessages.listen(_handleIncomingMessage);
   }
@@ -58,6 +63,13 @@ class CanvasSyncCoordinator extends ChangeNotifier {
   /// Inactivity timeout after which a remote cursor automatically fades out.
   final Duration cursorExpiryDuration;
 
+  /// Whether durable outbound events (`stroke_end`, `layer_update`, `undo`,
+  /// `redo`) are persisted to [offlineQueue] while disconnected/reconnecting.
+  final bool queueEventsWhenOffline;
+
+  final bool _ownsOfflineQueue;
+  final OfflineSyncQueue _offlineQueue;
+
   late final StrokeDeltaBatcher _deltaBatcher;
   StreamSubscription<SyncSessionInfo>? _sessionSub;
   StreamSubscription<SyncMessage>? _messageSub;
@@ -67,8 +79,15 @@ class CanvasSyncCoordinator extends ChangeNotifier {
 
   late String _localDisplayName;
   late Color _localCursorColor;
+  String? _lastRoomCode;
   DateTime? _lastCursorSentAt;
   bool _disposed = false;
+
+  /// Persistent offline queue storing outbound messages while disconnected.
+  OfflineSyncQueue get offlineQueue => _offlineQueue;
+
+  /// Number of outbound messages queued waiting for reconnection.
+  int get pendingOfflineCount => _offlineQueue.length;
 
   /// Display name sent with outbound cursor presence frames.
   String get localDisplayName => _localDisplayName;
@@ -132,22 +151,27 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     _deltaBatcher.addPoint(strokeId, point);
   }
 
-  /// Flushes pending delta points and broadcasts `stroke_end`.
+  /// Flushes pending delta points and broadcasts `stroke_end` (or enqueues it
+  /// in [offlineQueue] when disconnected/reconnecting).
   void notifyLocalStrokeEnd(Stroke completedStroke) {
     final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.strokeEnd(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      strokeId: completedStroke.id,
+      finalStroke: completedStroke,
+    );
+
     if (roomCode == null) {
       _deltaBatcher.discardStroke(completedStroke.id);
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
       return;
     }
+
     _deltaBatcher.flushStroke(completedStroke.id);
-    syncService.send(
-      SyncMessage.strokeEnd(
-        roomCode: roomCode,
-        senderId: syncService.localAuthorId,
-        strokeId: completedStroke.id,
-        finalStroke: completedStroke,
-      ),
-    );
+    syncService.send(message);
   }
 
   /// Discards buffered deltas and notifies remote peers to cancel a stroke.
@@ -204,39 +228,43 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     );
   }
 
-  /// Broadcasts an `undo` operation scoped to [authorId].
+  /// Broadcasts an `undo` operation scoped to [authorId] (or enqueues offline).
   void notifyLocalUndo({required String authorId, String? strokeId}) {
     final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.undo(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      authorId: authorId,
+      strokeId: strokeId,
+    );
     if (roomCode == null) {
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
       return;
     }
-    syncService.send(
-      SyncMessage.undo(
-        roomCode: roomCode,
-        senderId: syncService.localAuthorId,
-        authorId: authorId,
-        strokeId: strokeId,
-      ),
-    );
+    syncService.send(message);
   }
 
-  /// Broadcasts a `redo` operation scoped to [authorId].
+  /// Broadcasts a `redo` operation scoped to [authorId] (or enqueues offline).
   void notifyLocalRedo({required String authorId, String? strokeId}) {
     final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.redo(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      authorId: authorId,
+      strokeId: strokeId,
+    );
     if (roomCode == null) {
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
       return;
     }
-    syncService.send(
-      SyncMessage.redo(
-        roomCode: roomCode,
-        senderId: syncService.localAuthorId,
-        authorId: authorId,
-        strokeId: strokeId,
-      ),
-    );
+    syncService.send(message);
   }
 
-  /// Broadcasts a `layer_update` message for create, delete, reorder, or edit.
+  /// Broadcasts a `layer_update` message (or enqueues offline).
   void notifyLocalLayerUpdate({
     required LayerUpdateAction action,
     DrawingLayer? layer,
@@ -244,18 +272,33 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     List<DrawingLayer>? layers,
   }) {
     final String? roomCode = _activeRoomCode;
+    final SyncMessage message = SyncMessage.layerUpdate(
+      roomCode: roomCode ?? _lastRoomCode ?? 'offline',
+      senderId: syncService.localAuthorId,
+      action: action,
+      layer: layer,
+      layerId: layerId,
+      layers: layers,
+    );
     if (roomCode == null) {
+      if (queueEventsWhenOffline) {
+        _offlineQueue.enqueue(message);
+      }
       return;
     }
-    syncService.send(
-      SyncMessage.layerUpdate(
-        roomCode: roomCode,
-        senderId: syncService.localAuthorId,
-        action: action,
-        layer: layer,
-        layerId: layerId,
-        layers: layers,
-      ),
+    syncService.send(message);
+  }
+
+  /// Dispatches all pending messages stored in [offlineQueue] in FIFO order
+  /// when connected to a room.
+  Future<int> flushOfflineQueue() async {
+    final String? roomCode = _activeRoomCode;
+    if (roomCode == null || _offlineQueue.isEmpty) {
+      return 0;
+    }
+    return _offlineQueue.flushTo(
+      roomCode: roomCode,
+      sender: syncService.send,
     );
   }
 
@@ -299,11 +342,22 @@ class CanvasSyncCoordinator extends ChangeNotifier {
     );
   }
 
+  void _onOfflineQueueChanged() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   void _handleSessionChanged(SyncSessionInfo info) {
     if (_disposed) {
       return;
     }
-    if (info.connectionState == SyncConnectionState.disconnected) {
+    if (info.roomCode != null) {
+      _lastRoomCode = info.roomCode;
+    }
+    if (info.connectionState == SyncConnectionState.connected) {
+      flushOfflineQueue();
+    } else if (info.connectionState == SyncConnectionState.disconnected) {
       _clearRemoteCursors();
       drawingController.clearRemoteActiveStrokes();
     }
@@ -442,6 +496,10 @@ class CanvasSyncCoordinator extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _offlineQueue.removeListener(_onOfflineQueueChanged);
+    if (_ownsOfflineQueue) {
+      _offlineQueue.dispose();
+    }
     _deltaBatcher.dispose();
     _clearRemoteCursors();
     _sessionSub?.cancel();

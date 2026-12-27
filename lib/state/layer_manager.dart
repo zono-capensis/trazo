@@ -467,6 +467,41 @@ class LayerManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Loads a complete layer stack from a persisted [CanvasDocument], ensuring
+  /// at least one editable layer exists and selecting a drawable active layer.
+  void loadLayers(List<DrawingLayer> documentLayers) {
+    if (documentLayers.isEmpty) {
+      _layers
+        ..clear()
+        ..add(
+          const DrawingLayer(
+            id: DrawingLayer.defaultLayerId,
+            name: 'Capa 1',
+            isVisible: true,
+            isLocked: false,
+            opacity: 1.0,
+            order: 0,
+            isTemplateLayer: false,
+          ),
+        );
+      _activeLayerId = DrawingLayer.defaultLayerId;
+      _nextLayerCounter = 2;
+      notifyListeners();
+      return;
+    }
+
+    final List<DrawingLayer> sorted = List<DrawingLayer>.from(documentLayers)
+      ..sort((DrawingLayer a, DrawingLayer b) => a.order.compareTo(b.order));
+    _layers
+      ..clear()
+      ..addAll(sorted);
+    _normalizeOrders();
+    _nextLayerCounter =
+        _layers.where((DrawingLayer l) => !l.isTemplateLayer).length + 1;
+    _activeLayerId = _pickFallbackActiveLayerId();
+    notifyListeners();
+  }
+
   /// Serializes all layers in z-order to JSON maps.
   List<Map<String, dynamic>> toJsonList() {
     return _layers

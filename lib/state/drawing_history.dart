@@ -238,6 +238,19 @@ class DrawingHistory extends ChangeNotifier {
     _invalidateAndNotify();
   }
 
+  /// Replaces the entire timeline with [strokes] (used when opening a saved
+  /// [CanvasDocument] from local storage), sorting deterministically and
+  /// rebuilding per-author undo stacks.
+  void replaceAllStrokes(List<Stroke> strokes) {
+    _timeline
+      ..clear()
+      ..addAll(strokes)
+      ..sort(Stroke.compareDeterministic);
+    _hiddenStrokeIds.clear();
+    _rebuildAuthorStacks();
+    _invalidateAndNotify();
+  }
+
   /// Clears all strokes and resets undo/redo stacks for all authors.
   void clear() {
     final bool hadData =
