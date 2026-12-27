@@ -13,6 +13,7 @@ import 'package:flutter/gestures.dart'
         kPrimaryButton;
 import 'package:flutter/widgets.dart';
 
+import '../models/brush_type.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import 'drawing_controller.dart';
@@ -40,13 +41,16 @@ class DrawingCanvas extends StatefulWidget {
     this.pressureNormalizer = const PressureNormalizer(),
     this.stylusOnly = true,
     this.authorId = 'local-user',
+    this.brushType = BrushType.pen,
     this.strokeColor = const Color(0xFF1A1A1A),
     this.baseWidth = 3.5,
+    this.opacity = 1.0,
     this.backgroundColor = const Color(0xFFFAFAFA),
     this.minScale = 0.5,
     this.maxScale = 5.0,
     this.onStrokeCompleted,
   }) : assert(baseWidth > 0.0),
+       assert(opacity >= 0.0 && opacity <= 1.0),
        assert(minScale > 0.0),
        assert(maxScale >= minScale);
 
@@ -66,11 +70,18 @@ class DrawingCanvas extends StatefulWidget {
   /// Author identifier attached to every newly created [Stroke].
   final String authorId;
 
+  /// Active brush tool used for new strokes (`invertedStylus` always forces
+  /// [BrushType.eraser]).
+  final BrushType brushType;
+
   /// Default ink color for non-eraser strokes.
   final Color strokeColor;
 
   /// Nominal stroke width in logical canvas pixels.
   final double baseWidth;
+
+  /// Opacity applied to newly created strokes in `[0.0, 1.0]`.
+  final double opacity;
 
   /// Solid background color rendered beneath the stroke layers.
   final Color backgroundColor;
@@ -255,13 +266,20 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     _activeDrawingPointerKind = event.kind;
     _lastNormalizedPressure = null;
 
-    final bool isEraser = event.kind == PointerDeviceKind.invertedStylus;
+    final bool isInvertedEraser =
+        event.kind == PointerDeviceKind.invertedStylus;
+    final BrushType activeBrush = isInvertedEraser
+        ? BrushType.eraser
+        : widget.brushType;
+    final bool isEraser = activeBrush == BrushType.eraser;
     final StrokePoint initialPoint = _createStrokePoint(event);
     _controller.startStroke(
       authorId: widget.authorId,
       color: widget.strokeColor,
       baseWidth: widget.baseWidth,
+      brushType: activeBrush,
       isEraser: isEraser,
+      opacity: isEraser ? 1.0 : widget.opacity,
       initialPoint: initialPoint,
     );
   }

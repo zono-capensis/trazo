@@ -1,15 +1,31 @@
-import 'dart:ui' show BlendMode, Canvas, Color, Offset, Paint, PaintingStyle, Path, Size, StrokeCap, StrokeJoin;
+import 'dart:math' as math;
+import 'dart:ui'
+    show
+        BlendMode,
+        BlurStyle,
+        Canvas,
+        Color,
+        MaskFilter,
+        Offset,
+        Paint,
+        PaintingStyle,
+        Path,
+        Size,
+        StrokeCap,
+        StrokeJoin;
 
 import 'package:flutter/foundation.dart' show Listenable;
 import 'package:flutter/rendering.dart' show CustomPainter;
 import 'package:flutter/widgets.dart' show TransformationController;
 
+import '../models/brush_type.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
 
 /// Renders [Stroke]s using C1-continuous midpoint quadratic Bézier curves with
+/// brush-specific styling (`pen`, `pencil`, `marker`, `eraser`) and
 /// pressure-sensitive variable stroke width.
 class StrokeRenderer {
   /// Creates a [StrokeRenderer].
@@ -23,6 +39,10 @@ class StrokeRenderer {
 
   /// Maximum sub-Bézier subdivisions per curve segment to bound frame cost.
   static const int _maxSubdivisions = 6;
+
+  /// Effective opacity cap/scaling applied to marker strokes so highlighters
+  /// remain semi-transparent even at 100% user opacity.
+  static const double _markerOpacityScale = 0.65;
 
   /// Pressure normalizer used to compute per-point stroke widths.
   final PressureNormalizer pressureNormalizer;
@@ -38,14 +58,16 @@ class StrokeRenderer {
       points: stroke.points,
       color: stroke.color,
       baseWidth: stroke.baseWidth,
+      brushType: stroke.brushType,
       isEraser: stroke.isEraser,
+      opacity: stroke.opacity,
       eraserFallbackColor: eraserFallbackColor,
     );
   }
 
   /// Paints raw stroke point data onto [canvas].
   ///
-  /// When [isEraser] is true:
+  /// When [isEraser] is true (or [brushType] is [BrushType.eraser]):
   /// - If [eraserFallbackColor] is null, paints with [BlendMode.clear]
   ///   (intended for use inside `canvas.saveLayer`).
   /// - If [eraserFallbackColor] is provided, paints with [BlendMode.srcOver]
@@ -56,7 +78,9 @@ class StrokeRenderer {
     required List<StrokePoint> points,
     required Color color,
     required double baseWidth,
+    BrushType brushType = BrushType.pen,
     required bool isEraser,
+    double opacity = 1.0,
     Color? eraserFallbackColor,
   }) {
     final int count = points.length;
@@ -64,17 +88,360 @@ class StrokeRenderer {
       return;
     }
 
+    final BrushType effectiveBrush = isEraser ? BrushType.eraser : brushType;
+    final double clampedOpacity = opacity.clamp(0.0, 1.0);
+    if (effectiveBrush != BrushType.eraser && clampedOpacity <= 0.0) {
+      return;
+    }
+
+    switch (effectiveBrush) {
+      case BrushType.pen:
+        _paintUniformStroke(
+          canvas: canvas,
+          points: points,
+          color: color,
+          baseWidth: baseWidth,
+          brushType: BrushType.pen,
+          isEraser: false,
+          layerOpacity: clampedOpacity,
+        );
+      case BrushType.marker:
+        final double markerAlpha = (clampedOpacity * _markerOpacityScale).clamp(
+          0.05,
+          0.80,
+        );
+        _paintUniformStroke(
+          canvas: canvas,
+          points: points,
+          color: color,
+          baseWidth: baseWidth,
+          brushType: BrushType.marker,
+          isEraser: false,
+          layerOpacity: markerAlpha,
+        );
+      case BrushType.pencil:
+        _paintPencilStroke(
+          canvas: canvas,
+          points: points,
+          color: color,
+          baseWidth: baseWidth,
+          opacity: clampedOpacity,
+        );
+      case BrushType.eraser:
+        _paintUniformStroke(
+          canvas: canvas,
+          points: points,
+          color: color,
+          baseWidth: baseWidth,
+          brushType: BrushType.eraser,
+          isEraser: true,
+          layerOpacity: 1.0,
+          eraserFallbackColor: eraserFallbackColor,
+        );
+    }
+  }
+
+  /// Paints `pen`, `marker`, and `eraser` strokes.
+  ///
+  /// When [layerOpacity] < 1.0, wraps the stroke in `canvas.saveLayer` and
+  /// draws internal Bézier segments at full opacity so overlapping round joins
+  /// never create dark "beading" artifacts.
+  void _paintUniformStroke({
+    required Canvas canvas,
+    required List<StrokePoint> points,
+    required Color color,
+    required double baseWidth,
+    required BrushType brushType,
+    required bool isEraser,
+    required double layerOpacity,
+    Color? eraserFallbackColor,
+  }) {
+    final bool useOpacityLayer = !isEraser && layerOpacity < 0.999;
+    if (useOpacityLayer) {
+      canvas.saveLayer(
+        null,
+        Paint()..color = Color.fromRGBO(0, 0, 0, layerOpacity),
+      );
+    }
+
+    final Color opaqueInk = Color(color.toARGB32() | 0xFF000000);
     final Paint paint = _createBasePaint(
-      color: color,
+      color: opaqueInk,
       isEraser: isEraser,
       eraserFallbackColor: eraserFallbackColor,
     );
+
+    _paintBezierChain(
+      canvas: canvas,
+      points: points,
+      baseWidth: baseWidth,
+      brushType: brushType,
+      isEraser: isEraser,
+      paint: paint,
+    );
+
+    if (useOpacityLayer) {
+      canvas.restore();
+    }
+  }
+
+  /// Paints a soft graphite pencil stroke whose density and subtle paper-tooth
+  /// grain react deterministically to stylus pressure.
+  void _paintPencilStroke({
+    required Canvas canvas,
+    required List<StrokePoint> points,
+    required Color color,
+    required double baseWidth,
+    required double opacity,
+  }) {
+    final bool useOpacityLayer = opacity < 0.999;
+    if (useOpacityLayer) {
+      canvas.saveLayer(
+        null,
+        Paint()..color = Color.fromRGBO(0, 0, 0, opacity),
+      );
+    }
+
+    final Color baseInk = Color(color.toARGB32() | 0xFF000000);
+    final int count = points.length;
+
+    // Pass 1: Soft graphite halo (gives subtle paper-tooth softness).
+    final Paint softPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 0.75);
+
+    // Pass 2: Crisp graphite core + deterministic micro-grain stippling.
+    final Paint corePaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+
+    final Paint grainPaint = Paint()
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    if (count == 1) {
+      final StrokePoint p = points[0];
+      final double width = _widthForPoint(
+        point: p,
+        baseWidth: baseWidth,
+        brushType: BrushType.pencil,
+        isEraser: false,
+      );
+      final double alpha = _pencilAlphaForPressure(p.pressure);
+      softPaint
+        ..style = PaintingStyle.fill
+        ..color = baseInk.withValues(alpha: alpha * 0.35);
+      canvas.drawCircle(p.offset, width * 0.6, softPaint);
+
+      grainPaint.color = baseInk.withValues(alpha: alpha * 0.75);
+      canvas.drawCircle(p.offset, width * 0.42, grainPaint);
+      _paintPencilGrainCluster(
+        canvas: canvas,
+        center: p.offset,
+        radius: width * 0.55,
+        seed: 1,
+        color: baseInk.withValues(alpha: alpha * 0.5),
+        paint: grainPaint,
+      );
+      if (useOpacityLayer) {
+        canvas.restore();
+      }
+      return;
+    }
+
+    final Path path = Path();
+
+    void drawPencilSegment({
+      required Offset start,
+      required Offset? control,
+      required Offset end,
+      required double width,
+      required double pressure,
+      required int segmentIndex,
+    }) {
+      final double alpha = _pencilAlphaForPressure(pressure);
+
+      // Soft translucent graphite bed.
+      softPaint
+        ..color = baseInk.withValues(alpha: alpha * 0.30)
+        ..strokeWidth = width * 1.22;
+
+      // Textured graphite core.
+      corePaint
+        ..color = baseInk.withValues(alpha: alpha * 0.68)
+        ..strokeWidth = math.max(0.8, width * 0.82);
+
+      path.reset();
+      path.moveTo(start.dx, start.dy);
+      if (control != null) {
+        path.quadraticBezierTo(control.dx, control.dy, end.dx, end.dy);
+      } else {
+        path.lineTo(end.dx, end.dy);
+      }
+      canvas.drawPath(path, softPaint);
+      canvas.drawPath(path, corePaint);
+
+      // Deterministic graphite grain particles along the segment.
+      final Offset mid = control != null
+          ? Offset(
+              (start.dx + (2.0 * control.dx) + end.dx) * 0.25,
+              (start.dy + (2.0 * control.dy) + end.dy) * 0.25,
+            )
+          : _midpoint(start, end);
+
+      _paintPencilGrainCluster(
+        canvas: canvas,
+        center: mid,
+        radius: width * 0.52,
+        seed: segmentIndex,
+        color: baseInk.withValues(alpha: alpha * 0.52),
+        paint: grainPaint,
+      );
+    }
+
+    if (count == 2) {
+      final StrokePoint p0 = points[0];
+      final StrokePoint p1 = points[1];
+      final double w =
+          (_widthForPoint(
+                point: p0,
+                baseWidth: baseWidth,
+                brushType: BrushType.pencil,
+                isEraser: false,
+              ) +
+              _widthForPoint(
+                point: p1,
+                baseWidth: baseWidth,
+                brushType: BrushType.pencil,
+                isEraser: false,
+              )) *
+          0.5;
+      drawPencilSegment(
+        start: p0.offset,
+        control: null,
+        end: p1.offset,
+        width: w,
+        pressure: (p0.pressure + p1.pressure) * 0.5,
+        segmentIndex: 1,
+      );
+    } else {
+      final StrokePoint first = points[0];
+      final StrokePoint second = points[1];
+      final Offset firstMid = _midpoint(first.offset, second.offset);
+      final double firstW = _widthForPoint(
+        point: first,
+        baseWidth: baseWidth,
+        brushType: BrushType.pencil,
+        isEraser: false,
+      );
+      drawPencilSegment(
+        start: first.offset,
+        control: null,
+        end: firstMid,
+        width: firstW,
+        pressure: first.pressure,
+        segmentIndex: 0,
+      );
+
+      Offset prevMid = firstMid;
+      for (int i = 1; i < count - 1; i++) {
+        final StrokePoint control = points[i];
+        final StrokePoint next = points[i + 1];
+        final Offset nextMid = _midpoint(control.offset, next.offset);
+        final double width = _widthForPoint(
+          point: control,
+          baseWidth: baseWidth,
+          brushType: BrushType.pencil,
+          isEraser: false,
+        );
+        drawPencilSegment(
+          start: prevMid,
+          control: control.offset,
+          end: nextMid,
+          width: width,
+          pressure: control.pressure,
+          segmentIndex: i,
+        );
+        prevMid = nextMid;
+      }
+
+      final StrokePoint last = points[count - 1];
+      final double lastW = _widthForPoint(
+        point: last,
+        baseWidth: baseWidth,
+        brushType: BrushType.pencil,
+        isEraser: false,
+      );
+      drawPencilSegment(
+        start: prevMid,
+        control: null,
+        end: last.offset,
+        width: lastW,
+        pressure: last.pressure,
+        segmentIndex: count - 1,
+      );
+    }
+
+    if (useOpacityLayer) {
+      canvas.restore();
+    }
+  }
+
+  double _pencilAlphaForPressure(double pressure) {
+    final double clamped = pressure.isFinite ? pressure.clamp(0.0, 1.0) : 0.5;
+    return (0.18 + (0.72 * clamped)).clamp(0.15, 0.90);
+  }
+
+  /// Draws deterministic micro-grain flecks around [center] to simulate
+  /// graphite catching paper tooth without flickering across repaints.
+  void _paintPencilGrainCluster({
+    required Canvas canvas,
+    required Offset center,
+    required double radius,
+    required int seed,
+    required Color color,
+    required Paint paint,
+  }) {
+    if (radius < 0.6) {
+      return;
+    }
+    paint.color = color;
+    const int grainCount = 3;
+    final double dotRadius = (radius * 0.24).clamp(0.4, 1.6);
+
+    for (int k = 0; k < grainCount; k++) {
+      final int hash = ((seed + 1) * 73856093) ^ ((k + 1) * 19349663);
+      final double angle = (hash & 0xFF) / 255.0 * math.pi * 2.0;
+      final double radial = (((hash >> 8) & 0xFF) / 255.0) * radius;
+      final Offset pos = Offset(
+        center.dx + (math.cos(angle) * radial),
+        center.dy + (math.sin(angle) * radial),
+      );
+      canvas.drawCircle(pos, dotRadius, paint);
+    }
+  }
+
+  void _paintBezierChain({
+    required Canvas canvas,
+    required List<StrokePoint> points,
+    required double baseWidth,
+    required BrushType brushType,
+    required bool isEraser,
+    required Paint paint,
+  }) {
+    final int count = points.length;
 
     if (count == 1) {
       final StrokePoint point = points[0];
       final double width = _widthForPoint(
         point: point,
         baseWidth: baseWidth,
+        brushType: brushType,
         isEraser: isEraser,
       );
       paint.style = PaintingStyle.fill;
@@ -88,11 +455,13 @@ class StrokeRenderer {
       final double w0 = _widthForPoint(
         point: p0,
         baseWidth: baseWidth,
+        brushType: brushType,
         isEraser: isEraser,
       );
       final double w1 = _widthForPoint(
         point: p1,
         baseWidth: baseWidth,
+        brushType: brushType,
         isEraser: isEraser,
       );
       _drawVariableWidthLine(
@@ -114,11 +483,13 @@ class StrokeRenderer {
     final double wFirst = _widthForPoint(
       point: first,
       baseWidth: baseWidth,
+      brushType: brushType,
       isEraser: isEraser,
     );
     final double wSecond = _widthForPoint(
       point: second,
       baseWidth: baseWidth,
+      brushType: brushType,
       isEraser: isEraser,
     );
     final Offset firstMid = _midpoint(first.offset, second.offset);
@@ -143,6 +514,7 @@ class StrokeRenderer {
       final double nextWidth = _widthForPoint(
         point: nextPoint,
         baseWidth: baseWidth,
+        brushType: brushType,
         isEraser: isEraser,
       );
       final Offset nextMid = _midpoint(controlPoint.offset, nextPoint.offset);
@@ -212,11 +584,14 @@ class StrokeRenderer {
   double _widthForPoint({
     required StrokePoint point,
     required double baseWidth,
+    required BrushType brushType,
     required bool isEraser,
   }) {
     return pressureNormalizer.resolveStrokeWidth(
       baseWidth: baseWidth,
       pressure: point.pressure,
+      brushType: brushType,
+      tilt: point.tilt,
       isEraser: isEraser,
     );
   }
@@ -449,7 +824,9 @@ class ActiveStrokePainter extends CustomPainter {
       points: active.points,
       color: active.color,
       baseWidth: active.baseWidth,
+      brushType: active.brushType,
       isEraser: active.isEraser,
+      opacity: active.opacity,
       eraserFallbackColor: active.isEraser ? backgroundColor : null,
     );
 

@@ -4,15 +4,27 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:trazo/canvas/canvas.dart';
 import 'package:trazo/main.dart';
+import 'package:trazo/models/models.dart';
+import 'package:trazo/widgets/widgets.dart';
 
 void main() {
-  group('TrazoApp minimalist UI', () {
-    testWidgets('renders fullscreen canvas and toggles Solo lápiz mode', (
+  group('TrazoApp floating toolbar & tools UI', () {
+    testWidgets('renders toolbar controls and toggles Solo lápiz mode', (
       WidgetTester tester,
     ) async {
       await tester.pumpWidget(const TrazoApp());
 
       expect(find.byType(DrawingCanvas), findsOneWidget);
+      expect(find.byType(FloatingToolbar), findsOneWidget);
+      expect(find.byKey(const Key('brush_pen')), findsOneWidget);
+      expect(find.byKey(const Key('brush_pencil')), findsOneWidget);
+      expect(find.byKey(const Key('brush_marker')), findsOneWidget);
+      expect(find.byKey(const Key('brush_eraser')), findsOneWidget);
+      expect(find.byKey(const Key('color_picker_button')), findsOneWidget);
+      expect(find.byKey(const Key('stroke_settings_button')), findsOneWidget);
+      expect(find.byKey(const Key('undo_button')), findsOneWidget);
+      expect(find.byKey(const Key('redo_button')), findsOneWidget);
+      expect(find.byKey(const Key('clear_canvas_button')), findsOneWidget);
       expect(find.text('Solo lápiz'), findsOneWidget);
       expect(find.byIcon(Icons.edit), findsOneWidget);
 
@@ -20,6 +32,87 @@ void main() {
       await tester.pump();
 
       expect(find.byIcon(Icons.touch_app), findsOneWidget);
+    });
+
+    testWidgets(
+      'opens color picker, parses HEX, updates recent colors, and adjusts stroke settings',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(const TrazoApp());
+
+        // Open color picker and enter a custom HEX color.
+        await tester.tap(find.byKey(const Key('color_picker_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ColorPickerPanel), findsOneWidget);
+        expect(find.byKey(const Key('quick_palette_grid')), findsOneWidget);
+        expect(find.byKey(const Key('recent_colors_row')), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const Key('color_hex_input')),
+          'FF3366',
+        );
+        await tester.pump();
+
+        final DrawingCanvas canvasAfterHex = tester.widget<DrawingCanvas>(
+          find.byType(DrawingCanvas),
+        );
+        expect(canvasAfterHex.strokeColor, equals(const Color(0xFFFF3366)));
+
+        // Switch to stroke settings popover and verify sliders exist.
+        await tester.tap(find.byKey(const Key('stroke_settings_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(StrokeSettingsPanel), findsOneWidget);
+        expect(find.byKey(const Key('stroke_width_slider')), findsOneWidget);
+        expect(find.byKey(const Key('stroke_opacity_slider')), findsOneWidget);
+
+        // Select marker brush from toolbar.
+        await tester.tap(find.byKey(const Key('brush_marker')));
+        await tester.pump();
+
+        final DrawingCanvas canvasAfterMarker = tester.widget<DrawingCanvas>(
+          find.byType(DrawingCanvas),
+        );
+        expect(canvasAfterMarker.brushType, equals(BrushType.marker));
+      },
+    );
+
+    testWidgets('supports undo, redo, and clear canvas from toolbar', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(const TrazoApp());
+
+      // Draw a stroke with stylus below the toolbar.
+      final TestGesture stylus = await tester.startGesture(
+        const Offset(200, 300),
+        kind: PointerDeviceKind.stylus,
+      );
+      await stylus.moveTo(const Offset(320, 340));
+      await stylus.up();
+      await tester.pump();
+
+      DrawingCanvas canvasWidget() =>
+          tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+      expect(canvasWidget().controller!.strokes, hasLength(1));
+
+      // Undo removes the stroke.
+      await tester.tap(find.byKey(const Key('undo_button')));
+      await tester.pump();
+      expect(canvasWidget().controller!.strokes, isEmpty);
+
+      // Redo restores the stroke.
+      await tester.tap(find.byKey(const Key('redo_button')));
+      await tester.pump();
+      expect(canvasWidget().controller!.strokes, hasLength(1));
+
+      // Clear canvas with confirmation dialog.
+      await tester.tap(find.byKey(const Key('clear_canvas_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm_clear_button')));
+      await tester.pumpAndSettle();
+
+      expect(canvasWidget().controller!.strokes, isEmpty);
     });
   });
 
@@ -54,7 +147,7 @@ void main() {
     });
 
     testWidgets(
-      'captures stylus ink and invertedStylus automatic eraser strokes',
+      'captures brush type, opacity, and invertedStylus automatic eraser',
       (WidgetTester tester) async {
         final DrawingController controller = DrawingController();
         addTearDown(controller.dispose);
@@ -66,12 +159,15 @@ void main() {
                 controller: controller,
                 stylusOnly: true,
                 authorId: 'spen-user',
+                brushType: BrushType.pencil,
+                opacity: 0.75,
+                baseWidth: 5.0,
               ),
             ),
           ),
         );
 
-        // Draw with stylus.
+        // Draw with stylus using pencil brush.
         final TestGesture stylus = await tester.startGesture(
           const Offset(50, 50),
           kind: PointerDeviceKind.stylus,
@@ -82,11 +178,13 @@ void main() {
         await tester.pump();
 
         expect(controller.strokes, hasLength(1));
+        expect(controller.strokes.first.brushType, equals(BrushType.pencil));
+        expect(controller.strokes.first.opacity, equals(0.75));
         expect(controller.strokes.first.isEraser, isFalse);
         expect(controller.strokes.first.authorId, equals('spen-user'));
         expect(controller.strokes.first.points.length, greaterThanOrEqualTo(3));
 
-        // Erase automatically with invertedStylus.
+        // Erase automatically with invertedStylus (overrides pencil brush).
         final TestGesture eraser = await tester.startGesture(
           const Offset(80, 70),
           kind: PointerDeviceKind.invertedStylus,
@@ -96,6 +194,7 @@ void main() {
         await tester.pump();
 
         expect(controller.strokes, hasLength(2));
+        expect(controller.strokes.last.brushType, equals(BrushType.eraser));
         expect(controller.strokes.last.isEraser, isTrue);
       },
     );
@@ -129,7 +228,7 @@ void main() {
         kind: PointerDeviceKind.touch,
       );
 
-      // Pinch outward (2x span) and pan right by 50px.
+      // Pinch outward (2x span).
       await finger1.moveTo(const Offset(200, 200));
       await finger2.moveTo(const Offset(400, 200));
       await finger1.up();

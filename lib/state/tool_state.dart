@@ -1,0 +1,204 @@
+import 'dart:collection' show UnmodifiableListView;
+import 'dart:ui' show Color;
+
+import 'package:flutter/foundation.dart' show ChangeNotifier, immutable;
+
+import '../models/brush_type.dart';
+
+/// Immutable configuration for an individual brush tool.
+@immutable
+class BrushPreset {
+  /// Creates a [BrushPreset].
+  const BrushPreset({
+    required this.strokeWidth,
+    required this.opacity,
+  }) : assert(strokeWidth > 0.0),
+       assert(opacity >= 0.05 && opacity <= 1.0);
+
+  /// Base stroke width in logical pixels.
+  final double strokeWidth;
+
+  /// Opacity in the range `[0.05, 1.0]`.
+  final double opacity;
+
+  /// Returns a copy with updated width and/or opacity.
+  BrushPreset copyWith({double? strokeWidth, double? opacity}) {
+    return BrushPreset(
+      strokeWidth: strokeWidth ?? this.strokeWidth,
+      opacity: opacity ?? this.opacity,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is BrushPreset &&
+        other.strokeWidth == strokeWidth &&
+        other.opacity == opacity;
+  }
+
+  @override
+  int get hashCode => Object.hash(strokeWidth, opacity);
+}
+
+/// Manages the active drawing tool, per-brush stroke width and opacity,
+/// selected color, recent colors list, and stylus-only palm rejection mode.
+class ToolController extends ChangeNotifier {
+  /// Creates a [ToolController] with sensible tablet defaults for each brush.
+  ToolController({
+    BrushType initialBrush = BrushType.pen,
+    Color initialColor = const Color(0xFF1A1A1A),
+    bool initialStylusOnly = true,
+    this.maxRecentColors = 8,
+  }) : assert(maxRecentColors > 0),
+       _brushType = initialBrush,
+       _color = initialColor,
+       _stylusOnly = initialStylusOnly,
+       _recentColors = <Color>[initialColor],
+       _presets = <BrushType, BrushPreset>{
+         BrushType.pen: const BrushPreset(strokeWidth: 3.5, opacity: 1.0),
+         BrushType.pencil: const BrushPreset(strokeWidth: 4.0, opacity: 0.85),
+         BrushType.marker: const BrushPreset(strokeWidth: 18.0, opacity: 0.50),
+         BrushType.eraser: const BrushPreset(strokeWidth: 8.0, opacity: 1.0),
+       };
+
+  /// Minimum adjustable stroke width in logical pixels.
+  static const double minStrokeWidth = 1.0;
+
+  /// Maximum adjustable stroke width in logical pixels.
+  static const double maxStrokeWidth = 44.0;
+
+  /// Minimum adjustable stroke opacity.
+  static const double minOpacity = 0.05;
+
+  /// Maximum adjustable stroke opacity.
+  static const double maxOpacity = 1.0;
+
+  /// Maximum number of colors kept in [recentColors].
+  final int maxRecentColors;
+
+  final Map<BrushType, BrushPreset> _presets;
+  final List<Color> _recentColors;
+
+  BrushType _brushType;
+  Color _color;
+  bool _stylusOnly;
+
+  /// Currently active brush tool.
+  BrushType get brushType => _brushType;
+
+  /// Currently selected ink color.
+  Color get color => _color;
+
+  /// Base stroke width of the currently active brush.
+  double get strokeWidth => _presets[_brushType]!.strokeWidth;
+
+  /// Opacity of the currently active brush.
+  double get opacity => _presets[_brushType]!.opacity;
+
+  /// Whether palm-rejection stylus-only mode is enabled.
+  bool get stylusOnly => _stylusOnly;
+
+  /// Most recently used colors (most recent first, deduplicated).
+  List<Color> get recentColors => UnmodifiableListView<Color>(_recentColors);
+
+  /// Switches the active brush tool.
+  void selectBrush(BrushType brush) {
+    if (_brushType == brush) {
+      return;
+    }
+    _brushType = brush;
+    notifyListeners();
+  }
+
+  /// Updates the base stroke width for the currently active brush.
+  void setStrokeWidth(double width) {
+    final double clamped = width.clamp(minStrokeWidth, maxStrokeWidth);
+    final BrushPreset current = _presets[_brushType]!;
+    if (current.strokeWidth == clamped) {
+      return;
+    }
+    _presets[_brushType] = current.copyWith(strokeWidth: clamped);
+    notifyListeners();
+  }
+
+  /// Updates the opacity for the currently active brush.
+  void setOpacity(double value) {
+    final double clamped = value.clamp(minOpacity, maxOpacity);
+    final BrushPreset current = _presets[_brushType]!;
+    if (current.opacity == clamped) {
+      return;
+    }
+    _presets[_brushType] = current.copyWith(opacity: clamped);
+    notifyListeners();
+  }
+
+  /// Selects a new ink color.
+  ///
+  /// When [addToRecent] is `true`, updates [recentColors] immediately.
+  /// If the active tool is [BrushType.eraser], switches back to [BrushType.pen]
+  /// when [switchFromEraser] is `true` for smooth drawing ergonomics.
+  void selectColor(
+    Color newColor, {
+    bool addToRecent = false,
+    bool switchFromEraser = false,
+  }) {
+    final Color opaqueColor = Color(newColor.toARGB32() | 0xFF000000);
+    bool changed = false;
+
+    if (_color.toARGB32() != opaqueColor.toARGB32()) {
+      _color = opaqueColor;
+      changed = true;
+    }
+    if (switchFromEraser && _brushType == BrushType.eraser) {
+      _brushType = BrushType.pen;
+      changed = true;
+    }
+    if (addToRecent && _insertRecentColor(opaqueColor)) {
+      changed = true;
+    }
+
+    if (changed) {
+      notifyListeners();
+    }
+  }
+
+  /// Records [usedColor] at the front of [recentColors] (e.g., when a stroke is
+  /// drawn or confirmed from the color picker).
+  void recordUsedColor(Color usedColor) {
+    final Color opaqueColor = Color(usedColor.toARGB32() | 0xFF000000);
+    if (_insertRecentColor(opaqueColor)) {
+      notifyListeners();
+    }
+  }
+
+  /// Toggles stylus-only palm rejection mode.
+  void toggleStylusOnly() {
+    _stylusOnly = !_stylusOnly;
+    notifyListeners();
+  }
+
+  /// Sets stylus-only palm rejection mode explicitly.
+  void setStylusOnly(bool value) {
+    if (_stylusOnly == value) {
+      return;
+    }
+    _stylusOnly = value;
+    notifyListeners();
+  }
+
+  bool _insertRecentColor(Color color) {
+    final int targetArgb = color.toARGB32();
+    if (_recentColors.isNotEmpty && _recentColors.first.toARGB32() == targetArgb) {
+      return false;
+    }
+    _recentColors.removeWhere((Color item) => item.toARGB32() == targetArgb);
+    _recentColors.insert(0, color);
+    if (_recentColors.length > maxRecentColors) {
+      _recentColors.removeRange(maxRecentColors, _recentColors.length);
+    }
+    return true;
+  }
+}

@@ -3,8 +3,10 @@ import 'dart:ui' show Color;
 
 import 'package:flutter/foundation.dart' show ChangeNotifier, Listenable;
 
+import '../models/brush_type.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../state/drawing_history.dart';
 
 /// Internal mutable stroke data kept while a stroke is actively being drawn,
 /// avoiding O(N^2) list copies on 120Hz+ stylus move events.
@@ -14,7 +16,9 @@ class ActiveStrokeState {
     required this.authorId,
     required this.color,
     required this.baseWidth,
+    required this.brushType,
     required this.isEraser,
+    required this.opacity,
     required this.timestamp,
     required StrokePoint initialPoint,
   }) : _points = <StrokePoint>[initialPoint];
@@ -23,7 +27,9 @@ class ActiveStrokeState {
   final String authorId;
   final Color color;
   final double baseWidth;
+  final BrushType brushType;
   final bool isEraser;
+  final double opacity;
   final int timestamp;
   final List<StrokePoint> _points;
 
@@ -46,7 +52,9 @@ class ActiveStrokeState {
       points: _points,
       color: color,
       baseWidth: baseWidth,
+      brushType: brushType,
       isEraser: isEraser,
+      opacity: opacity,
       timestamp: timestamp,
     );
   }
@@ -56,25 +64,49 @@ class _LayerNotifier extends ChangeNotifier {
   void notify() => notifyListeners();
 }
 
-/// Manages committed and in-progress [Stroke]s with split notification channels
-/// so committed and active [RepaintBoundary] layers repaint independently.
+/// Manages committed (via [DrawingHistory]) and in-progress [Stroke]s with split
+/// notification channels so committed and active [RepaintBoundary] layers
+/// repaint independently.
 class DrawingController {
-  final List<Stroke> _strokes = <Stroke>[];
+  /// Creates a [DrawingController].
+  ///
+  /// If [history] is omitted, an internal [DrawingHistory] is created and
+  /// disposed automatically with this controller.
+  DrawingController({
+    DrawingHistory? history,
+    String defaultAuthorId = 'local-user',
+  }) : _ownsHistory = history == null,
+       _history = history ?? DrawingHistory(defaultAuthorId: defaultAuthorId) {
+    _history.addListener(_onHistoryChanged);
+  }
+
+  final bool _ownsHistory;
+  final DrawingHistory _history;
   final _LayerNotifier _committedNotifier = _LayerNotifier();
   final _LayerNotifier _activeNotifier = _LayerNotifier();
 
   ActiveStrokeState? _activeState;
 
+  /// History controller tracking committed strokes and per-author undo/redo.
+  DrawingHistory get history => _history;
+
   /// Notifies only when committed strokes change (stroke finished, added,
-  /// cleared). Drives the static committed strokes [RepaintBoundary].
+  /// undone, redone, or cleared). Drives the static committed strokes
+  /// [RepaintBoundary].
   Listenable get committedListenable => _committedNotifier;
 
   /// Notifies on every active stroke update (start, point append, end, cancel).
   /// Drives the high-frequency active stroke [RepaintBoundary].
   Listenable get activeStrokeListenable => _activeNotifier;
 
-  /// Read-only view of all committed strokes in drawing order.
-  List<Stroke> get strokes => UnmodifiableListView<Stroke>(_strokes);
+  /// Read-only view of all visible committed strokes in drawing order.
+  List<Stroke> get strokes => _history.strokes;
+
+  /// Whether the default author can undo a stroke.
+  bool get canUndo => _history.canUndo;
+
+  /// Whether the default author can redo a stroke.
+  bool get canRedo => _history.canRedo;
 
   /// Live mutable state of the stroke currently being drawn, if any.
   ActiveStrokeState? get activeStrokeState => _activeState;
@@ -85,22 +117,35 @@ class DrawingController {
   /// Whether a stroke is currently in progress.
   bool get hasActiveStroke => _activeState != null;
 
+  void _onHistoryChanged() {
+    _committedNotifier.notify();
+  }
+
   /// Begins a new active stroke.
   void startStroke({
     required String authorId,
     required Color color,
     required double baseWidth,
-    required bool isEraser,
     required StrokePoint initialPoint,
+    BrushType brushType = BrushType.pen,
+    bool? isEraser,
+    double opacity = 1.0,
     String? id,
     int? timestamp,
   }) {
+    final bool resolvedEraser = isEraser ?? (brushType == BrushType.eraser);
+    final BrushType resolvedBrush = resolvedEraser
+        ? BrushType.eraser
+        : brushType;
+
     _activeState = ActiveStrokeState(
       id: id ?? Stroke.generateId(),
       authorId: authorId,
       color: color,
       baseWidth: baseWidth,
-      isEraser: isEraser,
+      brushType: resolvedBrush,
+      isEraser: resolvedEraser,
+      opacity: opacity.clamp(0.0, 1.0),
       timestamp: timestamp ?? initialPoint.timestamp,
       initialPoint: initialPoint,
     );
@@ -117,7 +162,7 @@ class DrawingController {
     _activeNotifier.notify();
   }
 
-  /// Commits the active stroke into [strokes] and returns the immutable
+  /// Commits the active stroke into [history] and returns the immutable
   /// [Stroke], or `null` if no stroke was active.
   Stroke? endStroke() {
     final ActiveStrokeState? current = _activeState;
@@ -126,9 +171,8 @@ class DrawingController {
     }
     final Stroke committed = current.toImmutableStroke();
     _activeState = null;
-    _strokes.add(committed);
     _activeNotifier.notify();
-    _committedNotifier.notify();
+    _history.recordStroke(committed);
     return committed;
   }
 
@@ -144,28 +188,35 @@ class DrawingController {
     _activeNotifier.notify();
   }
 
-  /// Appends an already constructed [Stroke] directly to the committed list.
+  /// Appends an already constructed [Stroke] directly to [history].
   void addStroke(Stroke stroke) {
-    _strokes.add(stroke);
-    _committedNotifier.notify();
+    _history.recordStroke(stroke);
   }
+
+  /// Undoes the most recent stroke for [authorId] (defaults to history's
+  /// default author).
+  Stroke? undo({String? authorId}) => _history.undo(authorId: authorId);
+
+  /// Redoes the most recently undone stroke for [authorId] (defaults to
+  /// history's default author).
+  Stroke? redo({String? authorId}) => _history.redo(authorId: authorId);
 
   /// Removes all committed strokes and cancels any active stroke.
   void clear() {
     final bool hadActive = _activeState != null;
-    final bool hadCommitted = _strokes.isNotEmpty;
     _activeState = null;
-    _strokes.clear();
     if (hadActive) {
       _activeNotifier.notify();
     }
-    if (hadCommitted) {
-      _committedNotifier.notify();
-    }
+    _history.clear();
   }
 
   /// Releases internal change notifiers.
   void dispose() {
+    _history.removeListener(_onHistoryChanged);
+    if (_ownsHistory) {
+      _history.dispose();
+    }
     _committedNotifier.dispose();
     _activeNotifier.dispose();
   }

@@ -3,6 +3,7 @@ import 'dart:ui' show Color;
 
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
+import 'brush_type.dart';
 import 'stroke_point.dart';
 
 /// An immutable drawing or eraser stroke composed of ordered [StrokePoint]s.
@@ -15,17 +16,31 @@ class Stroke {
   ///
   /// The [points] list is copied into an unmodifiable list to preserve
   /// immutability across rendering and future sync operations.
+  ///
+  /// If [brushType] is omitted, it defaults to [BrushType.eraser] when
+  /// [isEraser] is `true`, and [BrushType.pen] otherwise. Conversely, if
+  /// [isEraser] is omitted, it is derived from `brushType == BrushType.eraser`.
   Stroke({
     required this.id,
     required this.authorId,
     required List<StrokePoint> points,
     required this.color,
     required this.baseWidth,
-    required this.isEraser,
+    BrushType? brushType,
+    bool? isEraser,
+    this.opacity = 1.0,
     required this.timestamp,
-  }) : points = List<StrokePoint>.unmodifiable(points);
+  }) : assert(baseWidth > 0.0),
+       assert(opacity >= 0.0 && opacity <= 1.0),
+       brushType =
+           brushType ?? ((isEraser ?? false) ? BrushType.eraser : BrushType.pen),
+       isEraser = isEraser ?? (brushType == BrushType.eraser),
+       points = List<StrokePoint>.unmodifiable(points);
 
   /// Deserializes a [Stroke] from a JSON map.
+  ///
+  /// Remains backward-compatible with Module 2 payloads that do not include
+  /// `brushType` or `opacity`.
   factory Stroke.fromJson(Map<String, dynamic> json) {
     final List<dynamic> rawPoints = json['points'] as List<dynamic>;
     final List<StrokePoint> parsedPoints = rawPoints
@@ -35,13 +50,26 @@ class Stroke {
         )
         .toList(growable: false);
 
+    final bool? rawIsEraser = json['isEraser'] as bool?;
+    final String? rawBrushType = json['brushType'] as String?;
+    final BrushType resolvedBrushType = rawBrushType != null
+        ? BrushType.fromJson(rawBrushType)
+        : ((rawIsEraser ?? false) ? BrushType.eraser : BrushType.pen);
+    final bool resolvedIsEraser =
+        rawIsEraser ?? (resolvedBrushType == BrushType.eraser);
+    final double resolvedOpacity = json['opacity'] != null
+        ? (json['opacity'] as num).toDouble().clamp(0.0, 1.0)
+        : 1.0;
+
     return Stroke(
       id: json['id'] as String,
       authorId: json['authorId'] as String,
       points: parsedPoints,
       color: Color((json['color'] as num).toInt()),
       baseWidth: (json['baseWidth'] as num).toDouble(),
-      isEraser: json['isEraser'] as bool,
+      brushType: resolvedBrushType,
+      isEraser: resolvedIsEraser,
+      opacity: resolvedOpacity,
       timestamp: (json['timestamp'] as num).toInt(),
     );
   }
@@ -85,8 +113,14 @@ class Stroke {
   /// Nominal stroke width in logical pixels at standard pressure.
   final double baseWidth;
 
+  /// Brush tool used to render this stroke (`pen`, `pencil`, `marker`, `eraser`).
+  final BrushType brushType;
+
   /// Whether this stroke acts as an eraser instead of ink.
   final bool isEraser;
+
+  /// Stroke opacity in the range `[0.0, 1.0]`.
+  final double opacity;
 
   /// Stroke creation timestamp in microseconds since Unix epoch.
   final int timestamp;
@@ -103,16 +137,24 @@ class Stroke {
     List<StrokePoint>? points,
     Color? color,
     double? baseWidth,
+    BrushType? brushType,
     bool? isEraser,
+    double? opacity,
     int? timestamp,
   }) {
+    final BrushType nextBrushType = brushType ?? this.brushType;
+    final bool nextIsEraser =
+        isEraser ??
+        (brushType != null ? brushType == BrushType.eraser : this.isEraser);
     return Stroke(
       id: id ?? this.id,
       authorId: authorId ?? this.authorId,
       points: points ?? this.points,
       color: color ?? this.color,
       baseWidth: baseWidth ?? this.baseWidth,
-      isEraser: isEraser ?? this.isEraser,
+      brushType: nextBrushType,
+      isEraser: nextIsEraser,
+      opacity: opacity ?? this.opacity,
       timestamp: timestamp ?? this.timestamp,
     );
   }
@@ -127,7 +169,9 @@ class Stroke {
           .toList(growable: false),
       'color': color.toARGB32(),
       'baseWidth': baseWidth,
+      'brushType': brushType.toJson(),
       'isEraser': isEraser,
+      'opacity': opacity,
       'timestamp': timestamp,
     };
   }
@@ -143,7 +187,9 @@ class Stroke {
         listEquals<StrokePoint>(other.points, points) &&
         other.color == color &&
         other.baseWidth == baseWidth &&
+        other.brushType == brushType &&
         other.isEraser == isEraser &&
+        other.opacity == opacity &&
         other.timestamp == timestamp;
   }
 
@@ -154,7 +200,9 @@ class Stroke {
     Object.hashAll(points),
     color,
     baseWidth,
+    brushType,
     isEraser,
+    opacity,
     timestamp,
   );
 
@@ -162,6 +210,7 @@ class Stroke {
   String toString() {
     return 'Stroke(id: $id, authorId: $authorId, points: ${points.length}, '
         'color: ${color.toARGB32().toRadixString(16)}, '
-        'baseWidth: $baseWidth, isEraser: $isEraser, timestamp: $timestamp)';
+        'baseWidth: $baseWidth, brushType: ${brushType.name}, '
+        'isEraser: $isEraser, opacity: $opacity, timestamp: $timestamp)';
   }
 }
