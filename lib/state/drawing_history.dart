@@ -1,16 +1,19 @@
-import 'dart:collection' show UnmodifiableListView;
+import 'dart:collection' show UnmodifiableListView, UnmodifiableSetView;
 
 import 'package:flutter/foundation.dart' show ChangeNotifier;
 
 import '../models/stroke.dart';
 
-/// Manages drawing history with per-`authorId` undo/redo stacks.
+/// Manages drawing history with per-`authorId` undo/redo stacks and
+/// deterministic stroke ordering for conflict-free real-time synchronization.
 ///
-/// Strokes are stored in a shared timeline and hidden via tombstones when
-/// undone so that:
+/// Strokes are maintained in strict deterministic order
+/// ([Stroke.compareDeterministic]: `timestamp`, then `authorId`, then `id`)
+/// and hidden via tombstones when undone so that:
 /// - One user's `undo()` never removes strokes created by another author.
-/// - Calling `redo()` restores the stroke in its original Z-order relative to
-///   other authors' strokes (CRDT-friendly).
+/// - Calling `redo()` restores the stroke in its exact original Z-order.
+/// - Concurrent strokes arriving in different orders on two tablets always
+///   converge to the identical stroke list without losing any stroke.
 class DrawingHistory extends ChangeNotifier {
   /// Creates a [DrawingHistory] scoped by default to [defaultAuthorId].
   DrawingHistory({this.defaultAuthorId = 'local-user'});
@@ -26,7 +29,7 @@ class DrawingHistory extends ChangeNotifier {
 
   List<Stroke>? _cachedVisibleStrokes;
 
-  /// Read-only list of all currently visible strokes in drawing order.
+  /// Read-only list of all currently visible strokes in deterministic order.
   List<Stroke> get strokes {
     final List<Stroke>? cached = _cachedVisibleStrokes;
     if (cached != null) {
@@ -42,6 +45,9 @@ class DrawingHistory extends ChangeNotifier {
     _cachedVisibleStrokes = visible;
     return visible;
   }
+
+  /// Read-only view of hidden (undone) stroke IDs for `full_state_sync`.
+  Set<String> get hiddenStrokeIds => UnmodifiableSetView<String>(_hiddenStrokeIds);
 
   /// Whether there is at least one visible stroke on the canvas.
   bool get hasStrokes => strokes.isNotEmpty;
@@ -64,9 +70,20 @@ class DrawingHistory extends ChangeNotifier {
     return stack != null && stack.isNotEmpty;
   }
 
-  /// Records a newly committed [stroke] into the timeline and updates only
-  /// that stroke's author's undo/redo stacks.
+  /// Records a newly committed [stroke] into the deterministically sorted
+  /// timeline and updates only that stroke's author's undo/redo stacks.
   void recordStroke(Stroke stroke) {
+    final int existingIndex = _timeline.indexWhere(
+      (Stroke item) => item.id == stroke.id,
+    );
+    if (existingIndex >= 0) {
+      // Idempotent update if the stroke was already received.
+      _timeline[existingIndex] = stroke;
+      _timeline.sort(Stroke.compareDeterministic);
+      _invalidateAndNotify();
+      return;
+    }
+
     // Discard any previously undone strokes for this author since the new
     // stroke starts a new branch in their personal history.
     final List<String>? redoStack = _redoStacks[stroke.authorId];
@@ -77,7 +94,7 @@ class DrawingHistory extends ChangeNotifier {
       redoStack.clear();
     }
 
-    _timeline.add(stroke);
+    _insertSorted(stroke);
     _undoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
     _invalidateAndNotify();
   }
@@ -102,7 +119,7 @@ class DrawingHistory extends ChangeNotifier {
   }
 
   /// Redoes the most recently undone stroke belonging to [authorId] (defaults
-  /// to [defaultAuthorId]), restoring it in its original Z-order.
+  /// to [defaultAuthorId]), restoring it in its exact deterministic Z-order.
   ///
   /// Returns the restored [Stroke], or `null` if that author has nothing to
   /// redo.
@@ -119,6 +136,84 @@ class DrawingHistory extends ChangeNotifier {
     _invalidateAndNotify();
 
     return _findStrokeById(strokeId);
+  }
+
+  /// Applies a remote `undo` event for [authorId], targeting [strokeId] when
+  /// provided so out-of-order deliveries remain idempotent.
+  Stroke? applyRemoteUndo({required String authorId, String? strokeId}) {
+    if (strokeId == null) {
+      return undo(authorId: authorId);
+    }
+    final Stroke? target = _findStrokeById(strokeId);
+    if (target == null || target.authorId != authorId) {
+      return null;
+    }
+    if (_hiddenStrokeIds.contains(strokeId)) {
+      return target;
+    }
+    _undoStacks[authorId]?.remove(strokeId);
+    _hiddenStrokeIds.add(strokeId);
+    final List<String> redoStack = _redoStacks.putIfAbsent(
+      authorId,
+      () => <String>[],
+    );
+    if (!redoStack.contains(strokeId)) {
+      redoStack.add(strokeId);
+    }
+    _invalidateAndNotify();
+    return target;
+  }
+
+  /// Applies a remote `redo` event for [authorId], targeting [strokeId] when
+  /// provided so out-of-order deliveries remain idempotent.
+  Stroke? applyRemoteRedo({required String authorId, String? strokeId}) {
+    if (strokeId == null) {
+      return redo(authorId: authorId);
+    }
+    final Stroke? target = _findStrokeById(strokeId);
+    if (target == null || target.authorId != authorId) {
+      return null;
+    }
+    if (!_hiddenStrokeIds.contains(strokeId)) {
+      return target;
+    }
+    _redoStacks[authorId]?.remove(strokeId);
+    _hiddenStrokeIds.remove(strokeId);
+    final List<String> undoStack = _undoStacks.putIfAbsent(
+      authorId,
+      () => <String>[],
+    );
+    if (!undoStack.contains(strokeId)) {
+      undoStack.add(strokeId);
+    }
+    _invalidateAndNotify();
+    return target;
+  }
+
+  /// Deterministically merges a `full_state_sync` snapshot from a remote peer
+  /// without discarding concurrent local strokes.
+  void applyFullState({
+    required List<Stroke> strokes,
+    required Set<String> hiddenStrokeIds,
+  }) {
+    final Map<String, Stroke> mergedById = <String, Stroke>{
+      for (final Stroke local in _timeline) local.id: local,
+    };
+    for (final Stroke remote in strokes) {
+      mergedById[remote.id] = remote;
+    }
+
+    _timeline
+      ..clear()
+      ..addAll(mergedById.values)
+      ..sort(Stroke.compareDeterministic);
+
+    _hiddenStrokeIds
+      ..addAll(hiddenStrokeIds)
+      ..removeWhere((String id) => !mergedById.containsKey(id));
+
+    _rebuildAuthorStacks();
+    _invalidateAndNotify();
   }
 
   /// Removes all strokes belonging to [layerId] from the timeline and from
@@ -162,8 +257,39 @@ class DrawingHistory extends ChangeNotifier {
   }
 
   /// Read-only list of all strokes currently recorded in the timeline
-  /// (including undone tombstones), primarily useful for diagnostics.
+  /// (including undone tombstones), sorted deterministically.
   List<Stroke> get timeline => UnmodifiableListView<Stroke>(_timeline);
+
+  void _insertSorted(Stroke stroke) {
+    if (_timeline.isEmpty ||
+        Stroke.compareDeterministic(_timeline.last, stroke) <= 0) {
+      _timeline.add(stroke);
+      return;
+    }
+    int low = 0;
+    int high = _timeline.length;
+    while (low < high) {
+      final int mid = (low + high) >> 1;
+      if (Stroke.compareDeterministic(_timeline[mid], stroke) <= 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    _timeline.insert(low, stroke);
+  }
+
+  void _rebuildAuthorStacks() {
+    _undoStacks.clear();
+    _redoStacks.clear();
+    for (final Stroke stroke in _timeline) {
+      if (_hiddenStrokeIds.contains(stroke.id)) {
+        _redoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
+      } else {
+        _undoStacks.putIfAbsent(stroke.authorId, () => <String>[]).add(stroke.id);
+      }
+    }
+  }
 
   Stroke? _findStrokeById(String strokeId) {
     for (int i = _timeline.length - 1; i >= 0; i--) {

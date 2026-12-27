@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'canvas/canvas.dart';
 import 'models/models.dart';
 import 'state/state.dart';
+import 'sync/sync.dart';
 import 'widgets/widgets.dart';
 
 void main() {
@@ -22,10 +23,21 @@ typedef ReferenceImagePicker = Future<String?> Function();
 /// Root widget for the Trazo collaborative drawing application.
 class TrazoApp extends StatelessWidget {
   /// Creates the root [TrazoApp].
-  const TrazoApp({super.key, this.onPickReferenceImage});
+  const TrazoApp({
+    super.key,
+    this.onPickReferenceImage,
+    this.syncService,
+    this.localAuthorId = 'local-user',
+  });
 
   /// Optional custom gallery picker callback (defaults to `image_picker`).
   final ReferenceImagePicker? onPickReferenceImage;
+
+  /// Optional injected [SyncService] (defaults to [WebSocketSyncService]).
+  final SyncService? syncService;
+
+  /// Author identifier assigned to locally drawn strokes and sync messages.
+  final String localAuthorId;
 
   @override
   Widget build(BuildContext context) {
@@ -39,21 +51,33 @@ class TrazoApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      home: CanvasScreen(onPickReferenceImage: onPickReferenceImage),
+      home: CanvasScreen(
+        localAuthorId: localAuthorId,
+        onPickReferenceImage: onPickReferenceImage,
+        syncService: syncService,
+      ),
     );
   }
 }
 
-enum _ActivePopover { none, colorPicker, strokeSettings, layers, templates }
+enum _ActivePopover {
+  none,
+  colorPicker,
+  strokeSettings,
+  layers,
+  templates,
+  syncSession,
+}
 
 /// Fullscreen drawing screen hosting [DrawingCanvas], layered rendering,
-/// templates, a compact floating toolbar, and non-intrusive popovers.
+/// templates, real-time sync cursors, and a compact floating toolbar.
 class CanvasScreen extends StatefulWidget {
   /// Creates a [CanvasScreen].
   const CanvasScreen({
     super.key,
     this.localAuthorId = 'local-user',
     this.onPickReferenceImage,
+    this.syncService,
   });
 
   /// Author identifier assigned to locally drawn strokes and undo/redo stacks.
@@ -61,6 +85,9 @@ class CanvasScreen extends StatefulWidget {
 
   /// Optional override for picking a local reference image (useful for tests).
   final ReferenceImagePicker? onPickReferenceImage;
+
+  /// Optional injected [SyncService] transport (defaults to WebSockets).
+  final SyncService? syncService;
 
   @override
   State<CanvasScreen> createState() => _CanvasScreenState();
@@ -76,6 +103,10 @@ class _CanvasScreenState extends State<CanvasScreen> {
       TransformationController();
   final ImagePicker _imagePicker = ImagePicker();
 
+  late final bool _ownsSyncService;
+  late final SyncService _syncService;
+  late final CanvasSyncCoordinator _syncCoordinator;
+
   _ActivePopover _activePopover = _ActivePopover.none;
   String? _blockedNoticeMessage;
   Timer? _blockedNoticeTimer;
@@ -85,11 +116,27 @@ class _CanvasScreenState extends State<CanvasScreen> {
     super.initState();
     _drawingHistory = DrawingHistory(defaultAuthorId: widget.localAuthorId);
     _drawingController = DrawingController(history: _drawingHistory);
+
+    _ownsSyncService = widget.syncService == null;
+    _syncService =
+        widget.syncService ??
+        WebSocketSyncService(localAuthorId: widget.localAuthorId);
+    _syncCoordinator = CanvasSyncCoordinator(
+      syncService: _syncService,
+      drawingController: _drawingController,
+      layerManager: _layerManager,
+      localDisplayName: 'Tablet',
+      localCursorColor: _toolController.color,
+    );
   }
 
   @override
   void dispose() {
     _blockedNoticeTimer?.cancel();
+    _syncCoordinator.dispose();
+    if (_ownsSyncService) {
+      _syncService.dispose();
+    }
     _drawingController.dispose();
     _drawingHistory.dispose();
     _layerManager.dispose();
@@ -131,6 +178,27 @@ class _CanvasScreenState extends State<CanvasScreen> {
     if (!stroke.isEraser) {
       _toolController.recordUsedColor(stroke.color);
     }
+    _syncCoordinator.notifyLocalStrokeEnd(stroke);
+  }
+
+  void _handleLocalUndo() {
+    final Stroke? undone = _drawingController.undo();
+    if (undone != null) {
+      _syncCoordinator.notifyLocalUndo(
+        authorId: widget.localAuthorId,
+        strokeId: undone.id,
+      );
+    }
+  }
+
+  void _handleLocalRedo() {
+    final Stroke? redone = _drawingController.redo();
+    if (redone != null) {
+      _syncCoordinator.notifyLocalRedo(
+        authorId: widget.localAuthorId,
+        strokeId: redone.id,
+      );
+    }
   }
 
   void _handleDrawBlocked(LayerDrawBlockReason reason) {
@@ -151,7 +219,25 @@ class _CanvasScreenState extends State<CanvasScreen> {
   void _handleDeleteLayer(String layerId) {
     if (_layerManager.deleteLayer(layerId)) {
       _drawingController.removeStrokesForLayer(layerId);
+      _syncCoordinator.notifyLocalLayerUpdate(
+        action: LayerUpdateAction.delete,
+        layerId: layerId,
+      );
     }
+  }
+
+  void _handleLocalLayerChanged(
+    LayerUpdateAction action, {
+    DrawingLayer? layer,
+    String? layerId,
+    List<DrawingLayer>? layers,
+  }) {
+    _syncCoordinator.notifyLocalLayerUpdate(
+      action: action,
+      layer: layer,
+      layerId: layerId,
+      layers: layers,
+    );
   }
 
   Future<void> _handleImportReferenceImage() async {
@@ -170,10 +256,14 @@ class _CanvasScreenState extends State<CanvasScreen> {
     }
 
     final String fileName = pickedPath.split('/').last;
-    _layerManager.addReferenceImageLayer(
+    final DrawingLayer created = _layerManager.addReferenceImageLayer(
       imagePath: pickedPath,
       name: fileName.isNotEmpty ? 'Ref: $fileName' : 'Imagen de referencia',
       opacity: 0.5,
+    );
+    _syncCoordinator.notifyLocalLayerUpdate(
+      action: LayerUpdateAction.create,
+      layer: created,
     );
     await _referenceImageCache.preload(pickedPath);
   }
@@ -209,6 +299,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
     if (confirmed == true && mounted) {
       _drawingController.clear();
+      _syncCoordinator.broadcastFullState();
     }
   }
 
@@ -223,6 +314,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
           _toolController,
           _drawingHistory,
           _layerManager,
+          _syncCoordinator,
         ]),
         builder: (BuildContext context, _) {
           return Stack(
@@ -239,8 +331,24 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 baseWidth: _toolController.strokeWidth,
                 opacity: _toolController.opacity,
                 stylusOnly: _toolController.stylusOnly,
+                onStrokeStarted: _syncCoordinator.notifyLocalStrokeStart,
+                onStrokePointAppended: _syncCoordinator.notifyLocalStrokePoint,
                 onStrokeCompleted: _handleStrokeCompleted,
+                onStrokeCancelled: _syncCoordinator.notifyLocalStrokeCancelled,
+                onCursorMoved: (Offset scenePos, bool isDrawing) {
+                  _syncCoordinator.notifyLocalCursor(
+                    scenePosition: scenePos,
+                    isDrawing: isDrawing,
+                    color: _toolController.color,
+                  );
+                },
                 onDrawBlocked: _handleDrawBlocked,
+              ),
+
+              // Live remote participant cursors overlay
+              RemoteCursorsOverlay(
+                coordinator: _syncCoordinator,
+                transformationController: _transformationController,
               ),
 
               // Transparent barrier to dismiss open popovers without smudging
@@ -283,6 +391,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
                               _activePopover == _ActivePopover.layers,
                           isTemplatesPanelOpen:
                               _activePopover == _ActivePopover.templates,
+                          isSyncPanelOpen:
+                              _activePopover == _ActivePopover.syncSession,
+                          syncSessionInfo: _syncCoordinator.sessionInfo,
                           onBrushSelected: _handleBrushSelected,
                           onToggleColorPicker: () =>
                               _togglePopover(_ActivePopover.colorPicker),
@@ -292,8 +403,10 @@ class _CanvasScreenState extends State<CanvasScreen> {
                               _togglePopover(_ActivePopover.layers),
                           onToggleTemplatesPanel: () =>
                               _togglePopover(_ActivePopover.templates),
-                          onUndo: _drawingController.undo,
-                          onRedo: _drawingController.redo,
+                          onToggleSyncPanel: () =>
+                              _togglePopover(_ActivePopover.syncSession),
+                          onUndo: _handleLocalUndo,
+                          onRedo: _handleLocalRedo,
                           onClearCanvas: _confirmClearCanvas,
                           onToggleStylusOnly: _toolController.toggleStylusOnly,
                         ),
@@ -308,6 +421,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                                   color,
                                   switchFromEraser: true,
                                 );
+                                _syncCoordinator.setLocalCursorColor(color);
                               },
                               onColorCommitted: (Color color) {
                                 _toolController.selectColor(
@@ -315,6 +429,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                                   addToRecent: true,
                                   switchFromEraser: true,
                                 );
+                                _syncCoordinator.setLocalCursorColor(color);
                               },
                             ),
                           ),
@@ -337,6 +452,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                             child: LayersPanel(
                               layerManager: _layerManager,
                               onDeleteLayer: _handleDeleteLayer,
+                              onLocalLayerChanged: _handleLocalLayerChanged,
                             ),
                           ),
                         if (_activePopover == _ActivePopover.templates)
@@ -346,6 +462,30 @@ class _CanvasScreenState extends State<CanvasScreen> {
                               layerManager: _layerManager,
                               onImportReferenceImage:
                                   _handleImportReferenceImage,
+                              onLocalLayerChanged: _handleLocalLayerChanged,
+                            ),
+                          ),
+                        if (_activePopover == _ActivePopover.syncSession)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: SyncSessionPanel(
+                              sessionInfo: _syncCoordinator.sessionInfo,
+                              displayName: _syncCoordinator.localDisplayName,
+                              onDisplayNameChanged:
+                                  _syncCoordinator.setLocalDisplayName,
+                              onCreateRoom: (String? customUrl) async {
+                                await _syncService.createRoom(
+                                  serverUrl: customUrl,
+                                );
+                              },
+                              onJoinRoom:
+                                  (String roomCode, String serverUrl) async {
+                                    await _syncService.joinRoom(
+                                      roomCode: roomCode,
+                                      serverUrl: serverUrl,
+                                    );
+                                  },
+                              onDisconnect: _syncService.disconnect,
                             ),
                           ),
                       ],

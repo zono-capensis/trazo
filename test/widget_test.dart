@@ -6,6 +6,7 @@ import 'package:trazo/canvas/canvas.dart';
 import 'package:trazo/main.dart';
 import 'package:trazo/models/models.dart';
 import 'package:trazo/state/state.dart';
+import 'package:trazo/sync/sync.dart';
 import 'package:trazo/widgets/widgets.dart';
 
 void main() {
@@ -28,6 +29,7 @@ void main() {
       expect(find.byKey(const Key('clear_canvas_button')), findsOneWidget);
       expect(find.byKey(const Key('layers_panel_button')), findsOneWidget);
       expect(find.byKey(const Key('templates_panel_button')), findsOneWidget);
+      expect(find.byKey(const Key('sync_session_button')), findsOneWidget);
       expect(find.text('Solo lápiz'), findsOneWidget);
       expect(find.byIcon(Icons.edit), findsOneWidget);
 
@@ -204,6 +206,86 @@ void main() {
 
         // Advance past notice auto-dismiss timer so no pending timers remain.
         await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
+    testWidgets(
+      'opens session panel, creates room, shows Conectado (2/2), and renders live remote cursor',
+      (WidgetTester tester) async {
+        final InMemorySyncHub hub = InMemorySyncHub();
+        final InMemorySyncService hostSync = InMemorySyncService(
+          localAuthorId: 'samsung-tab',
+          hub: hub,
+        );
+        final InMemorySyncService guestSync = InMemorySyncService(
+          localAuthorId: 'lenovo-tab',
+          hub: hub,
+        );
+        addTearDown(() async {
+          await guestSync.dispose();
+          await hostSync.dispose();
+        });
+
+        await tester.pumpWidget(
+          TrazoApp(
+            localAuthorId: 'samsung-tab',
+            syncService: hostSync,
+          ),
+        );
+
+        // Open real-time session panel.
+        await tester.tap(find.byKey(const Key('sync_session_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SyncSessionPanel), findsOneWidget);
+        expect(find.text('Desconectado'), findsOneWidget);
+
+        // Create room -> transitions to Conectado (1/2) and displays 6-char code.
+        await tester.tap(find.byKey(const Key('create_room_button')));
+        await tester.pumpAndSettle();
+
+        final String? code = hostSync.sessionInfo.roomCode;
+        expect(code, isNotNull);
+        expect(code!.length, equals(6));
+        expect(find.text('Conectado (1/2)'), findsOneWidget);
+
+        // Second tablet joins -> updates status to Conectado (2/2).
+        await guestSync.joinRoom(
+          roomCode: code,
+          serverUrl: hostSync.sessionInfo.serverUrl!,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Conectado (2/2)'), findsOneWidget);
+
+        // Remote tablet sends cursor presence -> subtle cursor pill appears on canvas.
+        await guestSync.send(
+          SyncMessage.cursorPresence(
+            roomCode: code,
+            senderId: 'lenovo-tab',
+            cursor: const CursorPresence(
+              authorId: 'lenovo-tab',
+              displayName: 'Lenovo Tab',
+              color: Color(0xFFDC2626),
+              x: 240,
+              y: 260,
+              isDrawing: true,
+              isVisible: true,
+              timestamp: 1000,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const Key('remote_cursor_lenovo-tab')),
+          findsOneWidget,
+        );
+        expect(find.text('Lenovo Tab'), findsOneWidget);
+
+        // Disconnect cleanly and advance past cursor expiry timers.
+        await tester.tap(find.byKey(const Key('disconnect_room_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('Desconectado'), findsOneWidget);
       },
     );
   });

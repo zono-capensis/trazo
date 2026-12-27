@@ -406,6 +406,67 @@ class LayerManager extends ChangeNotifier {
     return created;
   }
 
+  /// Applies a remote layer creation or update received over real-time sync.
+  void applyRemoteLayerUpsert(DrawingLayer remoteLayer) {
+    final int existingIndex = _layers.indexWhere(
+      (DrawingLayer l) => l.id == remoteLayer.id,
+    );
+    if (existingIndex >= 0) {
+      _layers[existingIndex] = remoteLayer;
+    } else {
+      _layers.add(remoteLayer);
+    }
+    _layers.sort((DrawingLayer a, DrawingLayer b) {
+      final int orderCmp = a.order.compareTo(b.order);
+      if (orderCmp != 0) {
+        return orderCmp;
+      }
+      return a.id.compareTo(b.id);
+    });
+    _normalizeOrders();
+    notifyListeners();
+  }
+
+  /// Applies a remote layer deletion received over real-time sync.
+  void applyRemoteLayerDelete(String layerId) {
+    final int index = _layers.indexWhere((DrawingLayer l) => l.id == layerId);
+    if (index < 0 || !canDeleteLayer(layerId)) {
+      return;
+    }
+    _layers.removeAt(index);
+    _normalizeOrders();
+    if (_activeLayerId == layerId) {
+      _activeLayerId = _pickFallbackActiveLayerId();
+    }
+    notifyListeners();
+  }
+
+  /// Applies an authoritative ordered layer list received from `reorder` or
+  /// `full_state_sync` while keeping the local active layer valid.
+  void applyRemoteLayersSnapshot(List<DrawingLayer> remoteLayers) {
+    if (remoteLayers.isEmpty) {
+      return;
+    }
+    final List<DrawingLayer> sorted = List<DrawingLayer>.from(remoteLayers)
+      ..sort((DrawingLayer a, DrawingLayer b) {
+        final int orderCmp = a.order.compareTo(b.order);
+        if (orderCmp != 0) {
+          return orderCmp;
+        }
+        return a.id.compareTo(b.id);
+      });
+
+    _layers
+      ..clear()
+      ..addAll(sorted);
+    _normalizeOrders();
+
+    if (getById(_activeLayerId) == null) {
+      _activeLayerId = _pickFallbackActiveLayerId();
+    }
+    notifyListeners();
+  }
+
   /// Serializes all layers in z-order to JSON maps.
   List<Map<String, dynamic>> toJsonList() {
     return _layers

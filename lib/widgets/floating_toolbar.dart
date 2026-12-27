@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/brush_type.dart';
+import '../sync/sync_service.dart';
 
 /// Compact, non-intrusive floating toolbar docked over the fullscreen canvas.
 ///
@@ -23,11 +24,14 @@ class FloatingToolbar extends StatelessWidget {
     required this.isStrokeSettingsOpen,
     this.isLayersPanelOpen = false,
     this.isTemplatesPanelOpen = false,
+    this.isSyncPanelOpen = false,
+    this.syncSessionInfo = SyncSessionInfo.disconnected,
     required this.onBrushSelected,
     required this.onToggleColorPicker,
     required this.onToggleStrokeSettings,
     this.onToggleLayersPanel,
     this.onToggleTemplatesPanel,
+    this.onToggleSyncPanel,
     required this.onUndo,
     required this.onRedo,
     required this.onClearCanvas,
@@ -70,6 +74,12 @@ class FloatingToolbar extends StatelessWidget {
   /// Whether the templates panel is currently visible.
   final bool isTemplatesPanelOpen;
 
+  /// Whether the real-time session panel is currently visible.
+  final bool isSyncPanelOpen;
+
+  /// Latest real-time sync connection status for the discreet toolbar badge.
+  final SyncSessionInfo syncSessionInfo;
+
   /// Called when a brush icon is tapped.
   final ValueChanged<BrushType> onBrushSelected;
 
@@ -84,6 +94,9 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when the templates panel button is tapped.
   final VoidCallback? onToggleTemplatesPanel;
+
+  /// Called when the session/connect button is tapped.
+  final VoidCallback? onToggleSyncPanel;
 
   /// Called when the undo button is tapped.
   final VoidCallback onUndo;
@@ -288,6 +301,15 @@ class FloatingToolbar extends StatelessWidget {
                 ),
             ],
 
+            if (onToggleSyncPanel != null) ...<Widget>[
+              const _ToolbarDivider(),
+              _SyncStatusChip(
+                sessionInfo: syncSessionInfo,
+                isOpen: isSyncPanelOpen,
+                onTap: onToggleSyncPanel!,
+              ),
+            ],
+
             const _ToolbarDivider(),
 
             // Stylus-only palm rejection toggle
@@ -432,6 +454,78 @@ class _StylusOnlyChip extends StatelessWidget {
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
                     color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SyncStatusChip extends StatelessWidget {
+  const _SyncStatusChip({
+    required this.sessionInfo,
+    required this.isOpen,
+    required this.onTap,
+  });
+
+  final SyncSessionInfo sessionInfo;
+  final bool isOpen;
+  final VoidCallback onTap;
+
+  Color _dotColor() {
+    return switch (sessionInfo.connectionState) {
+      SyncConnectionState.disconnected => const Color(0xFF94A3B8),
+      SyncConnectionState.connecting ||
+      SyncConnectionState.reconnecting => const Color(0xFFF59E0B),
+      SyncConnectionState.connected => const Color(0xFF16A34A),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final bool connected = sessionInfo.isConnected;
+    final String label = connected
+        ? '${sessionInfo.participantCount}/${sessionInfo.maxParticipants}'
+        : 'Sesión';
+
+    return Tooltip(
+      message: 'Sesión / Conectar (${sessionInfo.statusLabel})',
+      child: Material(
+        color: isOpen
+            ? colors.primaryContainer
+            : colors.surfaceContainerHighest.withValues(alpha: 0.65),
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const Key('sync_session_button'),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: _dotColor(),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: isOpen
+                        ? colors.onPrimaryContainer
+                        : colors.onSurfaceVariant,
                   ),
                 ),
               ],

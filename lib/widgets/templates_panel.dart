@@ -4,6 +4,8 @@ import '../canvas/template_renderer.dart';
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
 import '../state/layer_manager.dart';
+import '../sync/sync_message.dart';
+import 'layers_panel.dart' show LocalLayerMutationCallback;
 
 /// Compact floating modal/popover for selecting procedural vector templates
 /// and importing a local gallery reference image with opacity control.
@@ -13,6 +15,7 @@ class TemplatesPanel extends StatelessWidget {
     super.key,
     required this.layerManager,
     required this.onImportReferenceImage,
+    this.onLocalLayerChanged,
   });
 
   /// Layer manager tracking active vector and reference template layers.
@@ -20,6 +23,9 @@ class TemplatesPanel extends StatelessWidget {
 
   /// Callback invoked when the user taps "Importar imagen".
   final VoidCallback onImportReferenceImage;
+
+  /// Optional callback fired after local template layer changes.
+  final LocalLayerMutationCallback? onLocalLayerChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -68,7 +74,24 @@ class TemplatesPanel extends StatelessWidget {
                       (CanvasTemplateType type) => _TemplateThumbnailCard(
                         type: type,
                         isSelected: activeType == type,
-                        onTap: () => layerManager.setVectorTemplate(type),
+                        onTap: () {
+                          layerManager.setVectorTemplate(type);
+                          if (type == CanvasTemplateType.blank) {
+                            onLocalLayerChanged?.call(
+                              LayerUpdateAction.delete,
+                              layerId: DrawingLayer.vectorTemplateLayerId,
+                            );
+                          } else {
+                            final DrawingLayer? updated =
+                                layerManager.vectorTemplateLayer;
+                            if (updated != null) {
+                              onLocalLayerChanged?.call(
+                                LayerUpdateAction.update,
+                                layer: updated,
+                              );
+                            }
+                          }
+                        },
                       ),
                     )
                     .toList(growable: false),

@@ -937,13 +937,28 @@ class ActiveStrokePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final ActiveStrokeState? active = controller.activeStrokeState;
-    if (active == null) {
+    final List<ActiveStrokeState> remotes = controller.remoteActiveStrokes;
+    final ActiveStrokeState? local = controller.activeStrokeState;
+    if (remotes.isEmpty && local == null) {
       return;
     }
 
+    for (final ActiveStrokeState remote in remotes) {
+      _paintActiveState(canvas, size, remote);
+    }
+    if (local != null) {
+      _paintActiveState(canvas, size, local);
+    }
+  }
+
+  void _paintActiveState(
+    Canvas canvas,
+    Size size,
+    ActiveStrokeState active,
+  ) {
     final DrawingLayer? targetLayer = layerManager?.getById(active.layerId);
-    if (targetLayer != null && (!targetLayer.isVisible || targetLayer.opacity <= 0.0)) {
+    if (targetLayer != null &&
+        (!targetLayer.isVisible || targetLayer.opacity <= 0.0)) {
       return;
     }
 

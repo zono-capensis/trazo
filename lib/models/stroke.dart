@@ -81,6 +81,23 @@ class Stroke {
 
   static final Random _secureRandom = Random.secure();
 
+  /// Deterministic total ordering for conflict-free merging of concurrent
+  /// strokes across devices:
+  /// 1. `timestamp` (ascending)
+  /// 2. `authorId` (lexicographical tie-breaker)
+  /// 3. `id` (lexicographical final tie-breaker)
+  static int compareDeterministic(Stroke a, Stroke b) {
+    final int timeCmp = a.timestamp.compareTo(b.timestamp);
+    if (timeCmp != 0) {
+      return timeCmp;
+    }
+    final int authorCmp = a.authorId.compareTo(b.authorId);
+    if (authorCmp != 0) {
+      return authorCmp;
+    }
+    return a.id.compareTo(b.id);
+  }
+
   /// Generates a globally unique RFC 4122 version 4 UUID string for a stroke.
   static String generateId() {
     final List<int> bytes = List<int>.generate(

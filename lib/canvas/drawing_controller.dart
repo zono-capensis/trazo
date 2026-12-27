@@ -90,6 +90,8 @@ class DrawingController {
   final _LayerNotifier _activeNotifier = _LayerNotifier();
 
   ActiveStrokeState? _activeState;
+  final Map<String, ActiveStrokeState> _remoteActiveStrokes =
+      <String, ActiveStrokeState>{};
 
   /// History controller tracking committed strokes and per-author undo/redo.
   DrawingHistory get history => _history;
@@ -118,8 +120,13 @@ class DrawingController {
   /// Immutable snapshot of the stroke currently being drawn, if any.
   Stroke? get activeStroke => _activeState?.toImmutableStroke();
 
-  /// Whether a stroke is currently in progress.
+  /// Whether a local stroke is currently in progress.
   bool get hasActiveStroke => _activeState != null;
+
+  /// Read-only list of live in-progress strokes currently being drawn by
+  /// remote participants.
+  List<ActiveStrokeState> get remoteActiveStrokes =>
+      List<ActiveStrokeState>.unmodifiable(_remoteActiveStrokes.values);
 
   void _onHistoryChanged() {
     _committedNotifier.notify();
@@ -194,6 +201,74 @@ class DrawingController {
     _activeNotifier.notify();
   }
 
+  /// Begins a live remote stroke received from a `stroke_start` sync message.
+  void startRemoteStroke(Stroke stroke) {
+    if (stroke.points.isEmpty) {
+      return;
+    }
+    final ActiveStrokeState state = ActiveStrokeState(
+      id: stroke.id,
+      authorId: stroke.authorId,
+      layerId: stroke.layerId,
+      color: stroke.color,
+      baseWidth: stroke.baseWidth,
+      brushType: stroke.brushType,
+      isEraser: stroke.isEraser,
+      opacity: stroke.opacity,
+      timestamp: stroke.timestamp,
+      initialPoint: stroke.points.first,
+    );
+    for (int i = 1; i < stroke.points.length; i++) {
+      state.append(stroke.points[i]);
+    }
+    _remoteActiveStrokes[stroke.id] = state;
+    _activeNotifier.notify();
+  }
+
+  /// Appends batched points from a `stroke_points_delta` sync message to an
+  /// active remote stroke.
+  void appendRemotePoints(String strokeId, List<StrokePoint> points) {
+    final ActiveStrokeState? remote = _remoteActiveStrokes[strokeId];
+    if (remote == null || points.isEmpty) {
+      return;
+    }
+    for (final StrokePoint point in points) {
+      remote.append(point);
+    }
+    _activeNotifier.notify();
+  }
+
+  /// Finalizes (or cancels) an active remote stroke on `stroke_end` and
+  /// deterministically commits it into [history].
+  Stroke? endRemoteStroke(
+    String strokeId, {
+    Stroke? finalStroke,
+    bool cancelled = false,
+  }) {
+    final ActiveStrokeState? remote = _remoteActiveStrokes.remove(strokeId);
+    if (remote != null) {
+      _activeNotifier.notify();
+    }
+    if (cancelled) {
+      return null;
+    }
+    final Stroke? committed = finalStroke ?? remote?.toImmutableStroke();
+    if (committed == null) {
+      return null;
+    }
+    _history.recordStroke(committed);
+    return committed;
+  }
+
+  /// Discards all live remote stroke previews (e.g. upon disconnecting).
+  void clearRemoteActiveStrokes() {
+    if (_remoteActiveStrokes.isEmpty) {
+      return;
+    }
+    _remoteActiveStrokes.clear();
+    _activeNotifier.notify();
+  }
+
   /// Appends an already constructed [Stroke] directly to [history].
   void addStroke(Stroke stroke) {
     _history.recordStroke(stroke);
@@ -219,8 +294,10 @@ class DrawingController {
 
   /// Removes all committed strokes and cancels any active stroke.
   void clear() {
-    final bool hadActive = _activeState != null;
+    final bool hadActive =
+        _activeState != null || _remoteActiveStrokes.isNotEmpty;
     _activeState = null;
+    _remoteActiveStrokes.clear();
     if (hadActive) {
       _activeNotifier.notify();
     }

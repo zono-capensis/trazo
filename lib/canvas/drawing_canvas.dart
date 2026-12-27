@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart'
         PointerDeviceKind,
         PointerDownEvent,
         PointerEvent,
+        PointerHoverEvent,
         PointerMoveEvent,
         PointerScrollEvent,
         PointerSignalEvent,
@@ -53,7 +54,11 @@ class DrawingCanvas extends StatefulWidget {
     this.backgroundColor = const Color(0xFFFAFAFA),
     this.minScale = 0.5,
     this.maxScale = 5.0,
+    this.onStrokeStarted,
+    this.onStrokePointAppended,
     this.onStrokeCompleted,
+    this.onStrokeCancelled,
+    this.onCursorMoved,
     this.onDrawBlocked,
   }) : assert(baseWidth > 0.0),
        assert(opacity >= 0.0 && opacity <= 1.0),
@@ -105,8 +110,23 @@ class DrawingCanvas extends StatefulWidget {
   /// Maximum allowed viewport zoom scale.
   final double maxScale;
 
+  /// Optional callback invoked when a new local stroke starts.
+  final ValueChanged<Stroke>? onStrokeStarted;
+
+  /// Optional callback invoked when a point is appended to the active stroke.
+  final void Function(String strokeId, StrokePoint point)?
+  onStrokePointAppended;
+
   /// Optional callback invoked whenever a stroke is completed and committed.
   final ValueChanged<Stroke>? onStrokeCompleted;
+
+  /// Optional callback invoked when an in-progress stroke is cancelled.
+  final ValueChanged<String>? onStrokeCancelled;
+
+  /// Optional callback reporting local stylus/pointer position in scene space
+  /// along with whether the pointer is currently drawing (for remote cursor
+  /// presence).
+  final void Function(Offset scenePosition, bool isDrawing)? onCursorMoved;
 
   /// Optional callback invoked when the user attempts to draw or erase on a
   /// hidden, locked, or template layer.
@@ -309,6 +329,12 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
       opacity: isEraser ? 1.0 : widget.opacity,
       initialPoint: initialPoint,
     );
+
+    final Stroke? started = _controller.activeStroke;
+    if (started != null) {
+      widget.onStrokeStarted?.call(started);
+    }
+    widget.onCursorMoved?.call(initialPoint.offset, true);
   }
 
   void _handlePointerDown(PointerDownEvent event) {
@@ -377,7 +403,10 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
           _minScenePointDistanceSquared) {
         return;
       }
-      _controller.appendPoint(_createStrokePoint(event));
+      final StrokePoint nextPoint = _createStrokePoint(event);
+      _controller.appendPoint(nextPoint);
+      widget.onStrokePointAppended?.call(active.id, nextPoint);
+      widget.onCursorMoved?.call(nextPoint.offset, true);
       return;
     }
 
@@ -437,8 +466,11 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         );
         if ((endScenePos - active.lastPoint.offset).distanceSquared >=
             _minScenePointDistanceSquared) {
-          _controller.appendPoint(_createStrokePoint(event));
+          final StrokePoint endPoint = _createStrokePoint(event);
+          _controller.appendPoint(endPoint);
+          widget.onStrokePointAppended?.call(active.id, endPoint);
         }
+        widget.onCursorMoved?.call(endScenePos, false);
       }
       final Stroke? committed = _controller.endStroke();
       _resetDrawingPointer();
@@ -462,8 +494,12 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     // Discard cancelled strokes (e.g., OS-level palm rejection cancelling an
     // accidental palm contact).
     if (event.pointer == _activeDrawingPointerId) {
+      final String? cancelledId = _controller.activeStrokeState?.id;
       _controller.cancelActiveStroke();
       _resetDrawingPointer();
+      if (cancelledId != null) {
+        widget.onStrokeCancelled?.call(cancelledId);
+      }
     }
 
     if (_activeTouchPointers.remove(event.pointer) != null) {
@@ -475,6 +511,17 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
         _beginViewportGestureIfReady();
       }
     }
+  }
+
+  void _handlePointerHover(PointerHoverEvent event) {
+    if (widget.onCursorMoved == null) {
+      return;
+    }
+    if (widget.stylusOnly && !PressureNormalizer.isStylusKind(event.kind)) {
+      return;
+    }
+    final Offset scenePos = _transformController.toScene(event.localPosition);
+    widget.onCursorMoved?.call(scenePos, false);
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
@@ -519,6 +566,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
           behavior: HitTestBehavior.opaque,
           onPointerDown: _handlePointerDown,
           onPointerMove: _handlePointerMove,
+          onPointerHover: _handlePointerHover,
           onPointerUp: _handlePointerUp,
           onPointerCancel: _handlePointerCancel,
           onPointerSignal: _handlePointerSignal,

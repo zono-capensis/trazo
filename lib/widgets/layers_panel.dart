@@ -2,6 +2,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/drawing_layer.dart';
 import '../state/layer_manager.dart';
+import '../sync/sync_message.dart';
+
+/// Callback notifying a sync coordinator of local layer mutations.
+typedef LocalLayerMutationCallback =
+    void Function(
+      LayerUpdateAction action, {
+      DrawingLayer? layer,
+      String? layerId,
+      List<DrawingLayer>? layers,
+    });
 
 /// Compact floating panel for creating, deleting, selecting, reordering,
 /// locking, hiding, and adjusting opacity of canvas [DrawingLayer]s.
@@ -11,6 +21,7 @@ class LayersPanel extends StatelessWidget {
     super.key,
     required this.layerManager,
     required this.onDeleteLayer,
+    this.onLocalLayerChanged,
   });
 
   /// Layer manager driving the panel state.
@@ -19,6 +30,9 @@ class LayersPanel extends StatelessWidget {
   /// Callback invoked when the user deletes a layer (so the caller can also
   /// prune strokes belonging to the deleted layer from history).
   final ValueChanged<String> onDeleteLayer;
+
+  /// Optional callback fired after local layer create, update, or reorder.
+  final LocalLayerMutationCallback? onLocalLayerChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -57,7 +71,13 @@ class LayersPanel extends StatelessWidget {
                   ),
                   FilledButton.tonalIcon(
                     key: const Key('add_layer_button'),
-                    onPressed: layerManager.createLayer,
+                    onPressed: () {
+                      final DrawingLayer created = layerManager.createLayer();
+                      onLocalLayerChanged?.call(
+                        LayerUpdateAction.create,
+                        layer: created,
+                      );
+                    },
                     style: FilledButton.styleFrom(
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(
@@ -80,7 +100,13 @@ class LayersPanel extends StatelessWidget {
                 child: ReorderableListView.builder(
                   shrinkWrap: true,
                   buildDefaultDragHandles: false,
-                  onReorderItem: layerManager.reorderTopToBottom,
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    layerManager.reorderTopToBottom(oldIndex, newIndex);
+                    onLocalLayerChanged?.call(
+                      LayerUpdateAction.reorder,
+                      layers: layerManager.layers,
+                    );
+                  },
                   itemCount: orderedTopToBottom.length,
                   itemBuilder: (BuildContext context, int index) {
                     final DrawingLayer layer = orderedTopToBottom[index];
@@ -99,11 +125,44 @@ class LayersPanel extends StatelessWidget {
                       canMoveDown: canMoveDown,
                       canDelete: canDelete,
                       onSelect: () => layerManager.selectLayer(layer.id),
-                      onMoveUp: () => layerManager.moveLayerUp(layer.id),
-                      onMoveDown: () => layerManager.moveLayerDown(layer.id),
-                      onToggleVisibility: () =>
-                          layerManager.toggleVisibility(layer.id),
-                      onToggleLock: () => layerManager.toggleLock(layer.id),
+                      onMoveUp: () {
+                        layerManager.moveLayerUp(layer.id);
+                        onLocalLayerChanged?.call(
+                          LayerUpdateAction.reorder,
+                          layers: layerManager.layers,
+                        );
+                      },
+                      onMoveDown: () {
+                        layerManager.moveLayerDown(layer.id);
+                        onLocalLayerChanged?.call(
+                          LayerUpdateAction.reorder,
+                          layers: layerManager.layers,
+                        );
+                      },
+                      onToggleVisibility: () {
+                        layerManager.toggleVisibility(layer.id);
+                        final DrawingLayer? updated = layerManager.getById(
+                          layer.id,
+                        );
+                        if (updated != null) {
+                          onLocalLayerChanged?.call(
+                            LayerUpdateAction.update,
+                            layer: updated,
+                          );
+                        }
+                      },
+                      onToggleLock: () {
+                        layerManager.toggleLock(layer.id);
+                        final DrawingLayer? updated = layerManager.getById(
+                          layer.id,
+                        );
+                        if (updated != null) {
+                          onLocalLayerChanged?.call(
+                            LayerUpdateAction.update,
+                            layer: updated,
+                          );
+                        }
+                      },
                       onDelete: () => onDeleteLayer(layer.id),
                     );
                   },
@@ -151,6 +210,17 @@ class LayersPanel extends StatelessWidget {
                 max: 1.0,
                 onChanged: (double value) {
                   layerManager.setOpacity(activeLayer.id, value);
+                },
+                onChangeEnd: (_) {
+                  final DrawingLayer? updated = layerManager.getById(
+                    activeLayer.id,
+                  );
+                  if (updated != null) {
+                    onLocalLayerChanged?.call(
+                      LayerUpdateAction.update,
+                      layer: updated,
+                    );
+                  }
                 },
               ),
             ],
