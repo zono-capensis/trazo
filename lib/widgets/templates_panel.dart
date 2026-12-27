@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../canvas/template_renderer.dart';
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
 import '../state/layer_manager.dart';
@@ -9,6 +8,9 @@ import 'layers_panel.dart' show LocalLayerMutationCallback;
 
 /// Compact floating modal/popover for selecting procedural vector templates
 /// and importing a local gallery reference image with opacity control.
+///
+/// Uses lightweight vector icons for thumbnails instead of multiple nested
+/// `CustomPainter`s to avoid GPU command-buffer pressure on Android tablets.
 class TemplatesPanel extends StatelessWidget {
   /// Creates a [TemplatesPanel].
   const TemplatesPanel({
@@ -61,17 +63,17 @@ class TemplatesPanel extends StatelessWidget {
               ),
               const SizedBox(height: 10),
 
-              // 3x2 grid of procedural vector templates
+              // 3x2 grid of lightweight template selector cards
               GridView.count(
                 crossAxisCount: 3,
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
                 mainAxisSpacing: 8,
                 crossAxisSpacing: 8,
-                childAspectRatio: 1.05,
+                childAspectRatio: 1.08,
                 children: CanvasTemplateType.vectorTemplates
                     .map<Widget>(
-                      (CanvasTemplateType type) => _TemplateThumbnailCard(
+                      (CanvasTemplateType type) => _TemplateOptionCard(
                         type: type,
                         isSelected: activeType == type,
                         onTap: () {
@@ -242,8 +244,8 @@ class TemplatesPanel extends StatelessWidget {
   }
 }
 
-class _TemplateThumbnailCard extends StatelessWidget {
-  const _TemplateThumbnailCard({
+class _TemplateOptionCard extends StatelessWidget {
+  const _TemplateOptionCard({
     required this.type,
     required this.isSelected,
     required this.onTap,
@@ -253,13 +255,25 @@ class _TemplateThumbnailCard extends StatelessWidget {
   final bool isSelected;
   final VoidCallback onTap;
 
+  IconData _iconForType() {
+    return switch (type) {
+      CanvasTemplateType.blank => Icons.crop_square_outlined,
+      CanvasTemplateType.grid => Icons.grid_4x4,
+      CanvasTemplateType.dotGrid => Icons.grain,
+      CanvasTemplateType.calligraphy => Icons.format_align_left,
+      CanvasTemplateType.isometric => Icons.hexagon_outlined,
+      CanvasTemplateType.perspective => Icons.filter_center_focus,
+      CanvasTemplateType.referenceImage => Icons.image_outlined,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
 
     return Material(
       color: isSelected
-          ? colors.primaryContainer.withValues(alpha: 0.5)
+          ? colors.primaryContainer.withValues(alpha: 0.55)
           : colors.surfaceContainerLow,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
@@ -277,20 +291,16 @@ class _TemplateThumbnailCard extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.all(6),
           child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
               Expanded(
-                child: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFFFFFFF),
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(
-                      color: colors.outlineVariant.withValues(alpha: 0.4),
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: CustomPaint(
-                    painter: _TemplateThumbPainter(type: type),
+                child: Center(
+                  child: Icon(
+                    _iconForType(),
+                    size: 26,
+                    color: isSelected
+                        ? colors.primary
+                        : colors.onSurfaceVariant,
                   ),
                 ),
               ),
@@ -302,9 +312,7 @@ class _TemplateThumbnailCard extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                  color: isSelected
-                      ? colors.primary
-                      : colors.onSurfaceVariant,
+                  color: isSelected ? colors.primary : colors.onSurfaceVariant,
                 ),
               ),
             ],
@@ -312,22 +320,5 @@ class _TemplateThumbnailCard extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-class _TemplateThumbPainter extends CustomPainter {
-  const _TemplateThumbPainter({required this.type});
-
-  final CanvasTemplateType type;
-  static const TemplateRenderer _renderer = TemplateRenderer();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    _renderer.paintThumbnail(canvas, size, type);
-  }
-
-  @override
-  bool shouldRepaint(covariant _TemplateThumbPainter oldDelegate) {
-    return oldDelegate.type != type;
   }
 }

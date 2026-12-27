@@ -6,24 +6,30 @@ import 'package:flutter/painting.dart' show BoxFit, FittedSizes, applyBoxFit;
 import '../models/canvas_template.dart';
 
 /// Procedurally renders vector guide templates and imported reference images
-/// directly onto a Flutter [ui.Canvas] without heavy bitmap assets.
+/// using batched single-[ui.Path] / [ui.PointMode.points] draw calls with zero
+/// `saveLayer` allocations for high-refresh-rate Android tablets.
 class TemplateRenderer {
   /// Creates a [TemplateRenderer].
   const TemplateRenderer();
 
   /// Renders [template] in scene coordinates across [visibleSceneRect].
   ///
-  /// [viewportSize] defines the base reference frame for centered templates
-  /// (such as perspective vanishing point and reference images).
-  /// [viewportScale] keeps hairline guides crisp regardless of zoom level.
+  /// [opacity] (`0.0..1.0`) is baked directly into paint alpha so template
+  /// layers never require offscreen `saveLayer` allocations.
   void paintTemplate({
     required ui.Canvas canvas,
     required ui.Rect visibleSceneRect,
     required ui.Size viewportSize,
     required CanvasTemplate template,
     double viewportScale = 1.0,
+    double opacity = 1.0,
     ui.Image? referenceImage,
   }) {
+    final double clampedOpacity = opacity.clamp(0.0, 1.0);
+    if (clampedOpacity <= 0.0) {
+      return;
+    }
+
     final double safeScale = viewportScale > 0.05 ? viewportScale : 1.0;
 
     switch (template.type) {
@@ -36,6 +42,7 @@ class TemplateRenderer {
           spacing: template.spacing,
           color: template.lineColor,
           scale: safeScale,
+          opacity: clampedOpacity,
         );
       case CanvasTemplateType.dotGrid:
         _paintDotGrid(
@@ -44,6 +51,7 @@ class TemplateRenderer {
           spacing: template.spacing * 0.875,
           color: template.lineColor,
           scale: safeScale,
+          opacity: clampedOpacity,
         );
       case CanvasTemplateType.calligraphy:
         _paintCalligraphy(
@@ -52,6 +60,7 @@ class TemplateRenderer {
           rowHeight: template.spacing * 2.25,
           color: template.lineColor,
           scale: safeScale,
+          opacity: clampedOpacity,
         );
       case CanvasTemplateType.isometric:
         _paintIsometric(
@@ -60,6 +69,7 @@ class TemplateRenderer {
           spacing: template.spacing * 1.125,
           color: template.lineColor,
           scale: safeScale,
+          opacity: clampedOpacity,
         );
       case CanvasTemplateType.perspective:
         _paintPerspective(
@@ -68,6 +78,7 @@ class TemplateRenderer {
           viewportSize: viewportSize,
           color: template.lineColor,
           scale: safeScale,
+          opacity: clampedOpacity,
         );
       case CanvasTemplateType.referenceImage:
         if (referenceImage != null) {
@@ -75,33 +86,10 @@ class TemplateRenderer {
             canvas: canvas,
             viewportSize: viewportSize,
             image: referenceImage,
+            opacity: clampedOpacity,
           );
         }
     }
-  }
-
-  /// Renders a crisp miniature preview of a vector [type] for UI thumbnails.
-  void paintThumbnail(
-    ui.Canvas canvas,
-    ui.Size size,
-    CanvasTemplateType type, {
-    ui.Color lineColor = const ui.Color(0xFF64748B),
-  }) {
-    if (type == CanvasTemplateType.blank ||
-        type == CanvasTemplateType.referenceImage) {
-      return;
-    }
-    paintTemplate(
-      canvas: canvas,
-      visibleSceneRect: ui.Offset.zero & size,
-      viewportSize: size,
-      template: CanvasTemplate.vector(
-        type,
-        spacing: 12.0,
-        lineColor: lineColor,
-      ),
-      viewportScale: 1.0,
-    );
   }
 
   void _paintGrid({
@@ -110,38 +98,50 @@ class TemplateRenderer {
     required double spacing,
     required ui.Color color,
     required double scale,
+    required double opacity,
   }) {
-    final ui.Paint minorPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.35)
-      ..strokeWidth = 0.85 / scale
-      ..style = ui.PaintingStyle.stroke;
-
-    final ui.Paint majorPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.60)
-      ..strokeWidth = 1.25 / scale
-      ..style = ui.PaintingStyle.stroke;
-
     final int startCol = (rect.left / spacing).floor();
     final int endCol = (rect.right / spacing).ceil();
     final int startRow = (rect.top / spacing).floor();
     final int endRow = (rect.bottom / spacing).ceil();
 
-    // Guard against extreme zoom-out drawing excessive lines.
-    if ((endCol - startCol) > 400 || (endRow - startRow) > 400) {
+    if ((endCol - startCol) > 300 || (endRow - startRow) > 300) {
       return;
     }
 
+    final ui.Path minorPath = ui.Path();
+    final ui.Path majorPath = ui.Path();
+
     for (int col = startCol; col <= endCol; col++) {
       final double x = col * spacing;
-      final ui.Paint paint = col % 5 == 0 ? majorPaint : minorPaint;
-      canvas.drawLine(ui.Offset(x, rect.top), ui.Offset(x, rect.bottom), paint);
+      final ui.Path target = col % 5 == 0 ? majorPath : minorPath;
+      target
+        ..moveTo(x, rect.top)
+        ..lineTo(x, rect.bottom);
     }
 
     for (int row = startRow; row <= endRow; row++) {
       final double y = row * spacing;
-      final ui.Paint paint = row % 5 == 0 ? majorPaint : minorPaint;
-      canvas.drawLine(ui.Offset(rect.left, y), ui.Offset(rect.right, y), paint);
+      final ui.Path target = row % 5 == 0 ? majorPath : minorPath;
+      target
+        ..moveTo(rect.left, y)
+        ..lineTo(rect.right, y);
     }
+
+    canvas.drawPath(
+      minorPath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.35 * opacity)
+        ..strokeWidth = 0.85 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
+    canvas.drawPath(
+      majorPath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.60 * opacity)
+        ..strokeWidth = 1.25 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
   }
 
   void _paintDotGrid({
@@ -150,30 +150,35 @@ class TemplateRenderer {
     required double spacing,
     required ui.Color color,
     required double scale,
+    required double opacity,
   }) {
     final int startCol = (rect.left / spacing).floor();
     final int endCol = (rect.right / spacing).ceil();
     final int startRow = (rect.top / spacing).floor();
     final int endRow = (rect.bottom / spacing).ceil();
 
-    final int totalDots = (endCol - startCol + 1) * (endRow - startRow + 1);
-    if (totalDots > 25000) {
+    final int cols = endCol - startCol + 1;
+    final int rows = endRow - startRow + 1;
+    if (cols <= 0 || rows <= 0 || (cols * rows) > 12000) {
       return;
     }
 
-    final ui.Paint dotPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.65)
-      ..style = ui.PaintingStyle.fill
-      ..isAntiAlias = true;
-
-    final double radius = (1.45 / math.sqrt(scale)).clamp(0.6, 2.2);
-
+    final List<ui.Offset> points = <ui.Offset>[];
     for (int row = startRow; row <= endRow; row++) {
       final double y = row * spacing;
       for (int col = startCol; col <= endCol; col++) {
-        canvas.drawCircle(ui.Offset(col * spacing, y), radius, dotPaint);
+        points.add(ui.Offset(col * spacing, y));
       }
     }
+
+    final double diameter = (2.8 / math.sqrt(scale)).clamp(1.2, 4.4);
+    final ui.Paint dotPaint = ui.Paint()
+      ..color = color.withValues(alpha: 0.65 * opacity)
+      ..strokeWidth = diameter
+      ..strokeCap = ui.StrokeCap.round
+      ..isAntiAlias = true;
+
+    canvas.drawPoints(ui.PointMode.points, points, dotPaint);
   }
 
   void _paintCalligraphy({
@@ -182,31 +187,22 @@ class TemplateRenderer {
     required double rowHeight,
     required ui.Color color,
     required double scale,
+    required double opacity,
   }) {
-    final ui.Paint baselinePaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.68)
-      ..strokeWidth = 1.15 / scale;
-
-    final ui.Paint xHeightPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.45)
-      ..strokeWidth = 0.85 / scale;
-
-    final ui.Paint guidePaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.28)
-      ..strokeWidth = 0.75 / scale;
-
-    final ui.Paint slantPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.18)
-      ..strokeWidth = 0.7 / scale;
-
     final int startRow = (rect.top / rowHeight).floor();
     final int endRow = (rect.bottom / rowHeight).ceil();
-    if ((endRow - startRow) > 200) {
+    if ((endRow - startRow) > 160) {
       return;
     }
 
-    final double dashLength = 6.0 / scale;
-    final double gapLength = 5.0 / scale;
+    final ui.Path baselinePath = ui.Path();
+    final ui.Path xHeightPath = ui.Path();
+    final ui.Path guidePath = ui.Path();
+    final ui.Path slantPath = ui.Path();
+
+    final double dashLength = 8.0 / scale;
+    final double gapLength = 6.0 / scale;
+    final double dashStep = dashLength + gapLength;
 
     for (int row = startRow; row <= endRow; row++) {
       final double topY = row * rowHeight;
@@ -215,35 +211,31 @@ class TemplateRenderer {
       final double baselineY = topY + (rowHeight * 0.72);
       final double descenderY = topY + (rowHeight * 0.92);
 
-      // Ascender & descender subtle solid guides.
-      canvas.drawLine(
-        ui.Offset(rect.left, ascenderY),
-        ui.Offset(rect.right, ascenderY),
-        guidePaint,
-      );
-      canvas.drawLine(
-        ui.Offset(rect.left, descenderY),
-        ui.Offset(rect.right, descenderY),
-        guidePaint,
-      );
+      guidePath
+        ..moveTo(rect.left, ascenderY)
+        ..lineTo(rect.right, ascenderY)
+        ..moveTo(rect.left, descenderY)
+        ..lineTo(rect.right, descenderY);
 
-      // X-height dashed line.
-      _drawDashedHorizontalLine(
-        canvas: canvas,
-        left: rect.left,
-        right: rect.right,
-        y: xHeightY,
-        dashLength: dashLength,
-        gapLength: gapLength,
-        paint: xHeightPaint,
-      );
+      baselinePath
+        ..moveTo(rect.left, baselineY)
+        ..lineTo(rect.right, baselineY);
 
-      // Primary baseline.
-      canvas.drawLine(
-        ui.Offset(rect.left, baselineY),
-        ui.Offset(rect.right, baselineY),
-        baselinePaint,
-      );
+      if (dashStep > 0.0) {
+        double x = (rect.left / dashStep).floor() * dashStep;
+        int guard = 0;
+        while (x < rect.right && guard < 400) {
+          final double segStart = math.max(x, rect.left);
+          final double segEnd = math.min(x + dashLength, rect.right);
+          if (segEnd > segStart) {
+            xHeightPath
+              ..moveTo(segStart, xHeightY)
+              ..lineTo(segEnd, xHeightY);
+          }
+          x += dashStep;
+          guard++;
+        }
+      }
     }
 
     // Subtle 55° calligraphy slant guides.
@@ -252,16 +244,43 @@ class TemplateRenderer {
     final double slantSpacing = rowHeight * 0.85;
     final int startSlant = ((rect.left - dxPerHeight) / slantSpacing).floor();
     final int endSlant = ((rect.right + dxPerHeight) / slantSpacing).ceil();
-    if ((endSlant - startSlant) <= 220) {
+    if ((endSlant - startSlant) <= 180) {
       for (int i = startSlant; i <= endSlant; i++) {
         final double bottomX = i * slantSpacing;
-        canvas.drawLine(
-          ui.Offset(bottomX, rect.bottom),
-          ui.Offset(bottomX + dxPerHeight, rect.top),
-          slantPaint,
-        );
+        slantPath
+          ..moveTo(bottomX, rect.bottom)
+          ..lineTo(bottomX + dxPerHeight, rect.top);
       }
     }
+
+    canvas.drawPath(
+      slantPath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.18 * opacity)
+        ..strokeWidth = 0.7 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
+    canvas.drawPath(
+      guidePath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.28 * opacity)
+        ..strokeWidth = 0.75 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
+    canvas.drawPath(
+      xHeightPath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.45 * opacity)
+        ..strokeWidth = 0.85 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
+    canvas.drawPath(
+      baselinePath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.68 * opacity)
+        ..strokeWidth = 1.15 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
   }
 
   void _paintIsometric({
@@ -270,45 +289,35 @@ class TemplateRenderer {
     required double spacing,
     required ui.Color color,
     required double scale,
+    required double opacity,
   }) {
-    final ui.Paint linePaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.42)
-      ..strokeWidth = 0.85 / scale
-      ..style = ui.PaintingStyle.stroke;
-
-    // 30° / 150° / 90° isometric lattice.
     const double cos30 = 0.8660254037844386; // sqrt(3) / 2
     const double tan30 = 0.5773502691896257; // 1 / sqrt(3)
     final double colStep = spacing * cos30;
 
+    final ui.Path path = ui.Path();
+
     final int startCol = (rect.left / colStep).floor();
     final int endCol = (rect.right / colStep).ceil();
-    if ((endCol - startCol) <= 350) {
+    if ((endCol - startCol) <= 280) {
       for (int col = startCol; col <= endCol; col++) {
         final double x = col * colStep;
-        canvas.drawLine(
-          ui.Offset(x, rect.top),
-          ui.Offset(x, rect.bottom),
-          linePaint,
-        );
+        path
+          ..moveTo(x, rect.top)
+          ..lineTo(x, rect.bottom);
       }
     }
 
-    // Diagonal families: y = +tan(30°)*x + k*spacing and y = -tan(30°)*x + k*spacing.
     final double minC1 = rect.top - (tan30 * rect.right);
     final double maxC1 = rect.bottom - (tan30 * rect.left);
     final int startK1 = (minC1 / spacing).floor();
     final int endK1 = (maxC1 / spacing).ceil();
-    if ((endK1 - startK1) <= 350) {
+    if ((endK1 - startK1) <= 280) {
       for (int k = startK1; k <= endK1; k++) {
         final double intercept = k * spacing;
-        final double yLeft = (tan30 * rect.left) + intercept;
-        final double yRight = (tan30 * rect.right) + intercept;
-        canvas.drawLine(
-          ui.Offset(rect.left, yLeft),
-          ui.Offset(rect.right, yRight),
-          linePaint,
-        );
+        path
+          ..moveTo(rect.left, (tan30 * rect.left) + intercept)
+          ..lineTo(rect.right, (tan30 * rect.right) + intercept);
       }
     }
 
@@ -316,18 +325,22 @@ class TemplateRenderer {
     final double maxC2 = rect.bottom + (tan30 * rect.right);
     final int startK2 = (minC2 / spacing).floor();
     final int endK2 = (maxC2 / spacing).ceil();
-    if ((endK2 - startK2) <= 350) {
+    if ((endK2 - startK2) <= 280) {
       for (int k = startK2; k <= endK2; k++) {
         final double intercept = k * spacing;
-        final double yLeft = -(tan30 * rect.left) + intercept;
-        final double yRight = -(tan30 * rect.right) + intercept;
-        canvas.drawLine(
-          ui.Offset(rect.left, yLeft),
-          ui.Offset(rect.right, yRight),
-          linePaint,
-        );
+        path
+          ..moveTo(rect.left, -(tan30 * rect.left) + intercept)
+          ..lineTo(rect.right, -(tan30 * rect.right) + intercept);
       }
     }
+
+    canvas.drawPath(
+      path,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.42 * opacity)
+        ..strokeWidth = 0.85 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
   }
 
   void _paintPerspective({
@@ -336,25 +349,13 @@ class TemplateRenderer {
     required ui.Size viewportSize,
     required ui.Color color,
     required double scale,
+    required double opacity,
   }) {
     final ui.Offset vanishingPoint = ui.Offset(
       viewportSize.width * 0.5,
       viewportSize.height * 0.5,
     );
 
-    final ui.Paint rayPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.42)
-      ..strokeWidth = 0.9 / scale;
-
-    final ui.Paint horizonPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.78)
-      ..strokeWidth = 1.4 / scale;
-
-    final ui.Paint vpPaint = ui.Paint()
-      ..color = color.withValues(alpha: 0.85)
-      ..style = ui.PaintingStyle.fill;
-
-    // Max radius covering the entire visible scene rectangle.
     final double maxDx = math.max(
       (rect.left - vanishingPoint.dx).abs(),
       (rect.right - vanishingPoint.dx).abs(),
@@ -365,35 +366,51 @@ class TemplateRenderer {
     );
     final double rayLength = math.sqrt((maxDx * maxDx) + (maxDy * maxDy)) + 32;
 
-    // 24 radial perspective rays (every 15°).
+    final ui.Path raysPath = ui.Path();
     const int rayCount = 24;
     for (int i = 0; i < rayCount; i++) {
       if (i == 0 || i == rayCount ~/ 2) {
-        continue; // Horizon drawn separately with stronger stroke.
+        continue;
       }
       final double angle = (i * 2.0 * math.pi) / rayCount;
-      final ui.Offset target = ui.Offset(
-        vanishingPoint.dx + (math.cos(angle) * rayLength),
-        vanishingPoint.dy + (math.sin(angle) * rayLength),
-      );
-      canvas.drawLine(vanishingPoint, target, rayPaint);
+      raysPath
+        ..moveTo(vanishingPoint.dx, vanishingPoint.dy)
+        ..lineTo(
+          vanishingPoint.dx + (math.cos(angle) * rayLength),
+          vanishingPoint.dy + (math.sin(angle) * rayLength),
+        );
     }
 
-    // Horizon line spanning the visible width.
+    canvas.drawPath(
+      raysPath,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.42 * opacity)
+        ..strokeWidth = 0.9 / scale
+        ..style = ui.PaintingStyle.stroke,
+    );
+
     canvas.drawLine(
       ui.Offset(rect.left, vanishingPoint.dy),
       ui.Offset(rect.right, vanishingPoint.dy),
-      horizonPaint,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.78 * opacity)
+        ..strokeWidth = 1.4 / scale,
     );
 
-    // Vanishing point marker.
-    canvas.drawCircle(vanishingPoint, 4.0 / scale, vpPaint);
+    canvas.drawCircle(
+      vanishingPoint,
+      4.0 / scale,
+      ui.Paint()
+        ..color = color.withValues(alpha: 0.85 * opacity)
+        ..style = ui.PaintingStyle.fill,
+    );
   }
 
   void _paintReferenceImage({
     required ui.Canvas canvas,
     required ui.Size viewportSize,
     required ui.Image image,
+    required double opacity,
   }) {
     final ui.Size imageSize = ui.Size(
       image.width.toDouble(),
@@ -419,31 +436,9 @@ class TemplateRenderer {
       image,
       srcRect,
       dstRect,
-      ui.Paint()..filterQuality = ui.FilterQuality.medium,
+      ui.Paint()
+        ..color = ui.Color.fromRGBO(0, 0, 0, opacity)
+        ..filterQuality = ui.FilterQuality.medium,
     );
-  }
-
-  void _drawDashedHorizontalLine({
-    required ui.Canvas canvas,
-    required double left,
-    required double right,
-    required double y,
-    required double dashLength,
-    required double gapLength,
-    required ui.Paint paint,
-  }) {
-    final double step = dashLength + gapLength;
-    if (step <= 0.0) {
-      return;
-    }
-    double x = (left / step).floor() * step;
-    while (x < right) {
-      final double segStart = math.max(x, left);
-      final double segEnd = math.min(x + dashLength, right);
-      if (segEnd > segStart) {
-        canvas.drawLine(ui.Offset(segStart, y), ui.Offset(segEnd, y), paint);
-      }
-      x += step;
-    }
   }
 }

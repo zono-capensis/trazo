@@ -197,24 +197,15 @@ class CanvasExporter {
           continue;
         }
 
-        final bool useOpacity = layer.opacity < 0.999;
-        if (useOpacity) {
-          canvas.saveLayer(
-            logicalRect,
-            ui.Paint()..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
-          );
-        }
         templateRenderer.paintTemplate(
           canvas: canvas,
           visibleSceneRect: logicalRect,
           viewportSize: clampedLogical,
           template: template,
           viewportScale: 1.0,
+          opacity: layer.opacity,
           referenceImage: refImage,
         );
-        if (useOpacity) {
-          canvas.restore();
-        }
         continue;
       }
 
@@ -224,19 +215,23 @@ class CanvasExporter {
       }
 
       final bool hasEraser = layerStrokes.any((Stroke s) => s.isEraser);
-      final bool needsSaveLayer = hasEraser || layer.opacity < 0.999;
-      if (needsSaveLayer) {
+      if (hasEraser) {
         canvas.saveLayer(
           logicalRect,
           ui.Paint()..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
         );
       }
 
+      final double strokeLayerOpacity = hasEraser ? 1.0 : layer.opacity;
       for (final Stroke stroke in layerStrokes) {
-        strokeRenderer.paintStroke(canvas, stroke);
+        strokeRenderer.paintStroke(
+          canvas,
+          stroke,
+          layerOpacity: strokeLayerOpacity,
+        );
       }
 
-      if (needsSaveLayer) {
+      if (hasEraser) {
         canvas.restore();
       }
     }

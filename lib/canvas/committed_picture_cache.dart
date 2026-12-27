@@ -11,20 +11,22 @@ class _CachedLayerPicture {
 }
 
 /// Caches finalized per-layer vector strokes as GPU-ready [ui.Picture] display
-/// lists so 120Hz pinch-zoom/pan and unaffected layers never re-run Bézier
-/// tessellation or pencil grain loops on every frame.
+/// lists so 120Hz pinch-zoom/pan and unaffected layers never re-build paths on
+/// every frame, strictly disposing old [ui.Picture] instances on invalidation.
 class CommittedPictureCache {
   final Map<String, _CachedLayerPicture> _cache =
       <String, _CachedLayerPicture>{};
 
-  /// Returns a cached [ui.Picture] for [layerId] containing all [strokes],
-  /// recording a new picture only when the layer's stroke list actually changes.
+  /// Returns a cached [ui.Picture] for [layerId] containing all [strokes]
+  /// rendered with [layerOpacity], recording a new picture only when strokes or
+  /// [layerOpacity] actually change.
   ui.Picture getOrRecord({
     required String layerId,
     required List<Stroke> strokes,
+    required double layerOpacity,
     required StrokeRenderer renderer,
   }) {
-    final int signature = _computeSignature(strokes);
+    final int signature = _computeSignature(strokes, layerOpacity);
     final _CachedLayerPicture? existing = _cache[layerId];
     if (existing != null && existing.signature == signature) {
       return existing.picture;
@@ -35,7 +37,11 @@ class CommittedPictureCache {
     final ui.PictureRecorder recorder = ui.PictureRecorder();
     final ui.Canvas recordCanvas = ui.Canvas(recorder);
     for (final Stroke stroke in strokes) {
-      renderer.paintStroke(recordCanvas, stroke);
+      renderer.paintStroke(
+        recordCanvas,
+        stroke,
+        layerOpacity: layerOpacity,
+      );
     }
     final ui.Picture picture = recorder.endRecording();
     _cache[layerId] = _CachedLayerPicture(
@@ -45,7 +51,8 @@ class CommittedPictureCache {
     return picture;
   }
 
-  /// Removes cached pictures for any layers no longer present in [activeLayerIds].
+  /// Removes and disposes cached pictures for layers no longer in
+  /// [activeLayerIds].
   void pruneUnused(Set<String> activeLayerIds) {
     final List<String> staleKeys = _cache.keys
         .where((String id) => !activeLayerIds.contains(id))
@@ -63,17 +70,21 @@ class CommittedPictureCache {
     _cache.clear();
   }
 
-  int _computeSignature(List<Stroke> strokes) {
-    return Object.hashAll(
-      strokes.map<int>(
-        (Stroke s) => Object.hash(
-          s.id,
-          s.points.length,
-          s.color.toARGB32(),
-          s.baseWidth,
-          s.brushType,
-          s.opacity,
-          s.isEraser,
+  int _computeSignature(List<Stroke> strokes, double layerOpacity) {
+    final int quantizedOpacity = (layerOpacity.clamp(0.0, 1.0) * 1000).round();
+    return Object.hash(
+      quantizedOpacity,
+      Object.hashAll(
+        strokes.map<int>(
+          (Stroke s) => Object.hash(
+            s.id,
+            s.points.length,
+            s.color.toARGB32(),
+            s.baseWidth,
+            s.brushType,
+            s.opacity,
+            s.isEraser,
+          ),
         ),
       ),
     );
