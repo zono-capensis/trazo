@@ -5,24 +5,32 @@ import 'dart:ui'
         BlurStyle,
         Canvas,
         Color,
+        Image,
         MaskFilter,
         Offset,
         Paint,
         PaintingStyle,
         Path,
+        Rect,
         Size,
         StrokeCap,
         StrokeJoin;
 
 import 'package:flutter/foundation.dart' show Listenable;
 import 'package:flutter/rendering.dart' show CustomPainter;
-import 'package:flutter/widgets.dart' show TransformationController;
+import 'package:flutter/widgets.dart'
+    show Matrix4, MatrixUtils, TransformationController;
 
 import '../models/brush_type.dart';
+import '../models/canvas_template.dart';
+import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../state/layer_manager.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
+import 'reference_image_cache.dart';
+import 'template_renderer.dart';
 
 /// Renders [Stroke]s using C1-continuous midpoint quadratic Bézier curves with
 /// brush-specific styling (`pen`, `pencil`, `marker`, `eraser`) and
@@ -709,37 +717,152 @@ class StrokeRenderer {
   }
 }
 
-/// Paints all committed strokes from [controller].
+/// Paints all committed strokes and template layers in their exact z-order
+/// (`DrawingLayer.order`) with per-layer opacity and isolated layer erasing.
 ///
-/// Meant to be wrapped in its own [RepaintBoundary] so completed strokes are
-/// cached and not repainted during high-frequency active stylus movement.
+/// Meant to be wrapped in its own [RepaintBoundary] so completed strokes and
+/// templates stay cached during high-frequency active stylus movement.
 class CommittedStrokesPainter extends CustomPainter {
   /// Creates a [CommittedStrokesPainter].
   CommittedStrokesPainter({
     required this.controller,
     this.transformationController,
+    this.layerManager,
+    this.referenceImageCache,
     this.renderer = const StrokeRenderer(),
+    this.templateRenderer = const TemplateRenderer(),
   }) : super(
-         repaint: transformationController == null
-             ? controller.committedListenable
-             : Listenable.merge(<Listenable>[
-                 controller.committedListenable,
-                 transformationController,
-               ]),
+         repaint: Listenable.merge(<Listenable?>[
+           controller.committedListenable,
+           transformationController,
+           layerManager,
+           referenceImageCache,
+         ]),
        );
 
   /// Controller providing the list of committed strokes.
   final DrawingController controller;
 
-  /// Optional viewport transform applied before painting scene-space strokes.
+  /// Optional viewport transform applied before painting scene-space content.
   final TransformationController? transformationController;
+
+  /// Optional layer manager governing layer order, visibility, opacity, and
+  /// template layers. When `null`, all strokes render in a single flat layer.
+  final LayerManager? layerManager;
+
+  /// Optional decoded image cache for reference image template layers.
+  final ReferenceImageCache? referenceImageCache;
 
   /// Renderer used to draw each stroke.
   final StrokeRenderer renderer;
 
+  /// Renderer used to draw vector templates and reference images.
+  final TemplateRenderer templateRenderer;
+
   @override
   void paint(Canvas canvas, Size size) {
-    final List<Stroke> strokes = controller.strokes;
+    final LayerManager? manager = layerManager;
+    final List<Stroke> allStrokes = controller.strokes;
+
+    if (manager == null) {
+      _paintFlatStrokes(canvas, size, allStrokes);
+      return;
+    }
+
+    final List<DrawingLayer> layers = manager.layers;
+    if (layers.isEmpty) {
+      return;
+    }
+
+    final Map<String, List<Stroke>> strokesByLayer = <String, List<Stroke>>{};
+    for (final Stroke stroke in allStrokes) {
+      strokesByLayer
+          .putIfAbsent(stroke.layerId, () => <Stroke>[])
+          .add(stroke);
+    }
+
+    final Matrix4 matrix =
+        transformationController?.value ?? Matrix4.identity();
+    final double viewportScale = matrix.getMaxScaleOnAxis();
+    final Rect viewportRect = Offset.zero & size;
+    final Matrix4? inverse = Matrix4.tryInvert(matrix);
+    final Rect visibleSceneRect = inverse != null
+        ? MatrixUtils.transformRect(inverse, viewportRect)
+        : viewportRect;
+
+    for (final DrawingLayer layer in layers) {
+      if (!layer.isVisible || layer.opacity <= 0.0) {
+        continue;
+      }
+
+      if (layer.isTemplateLayer) {
+        final CanvasTemplate? template = layer.template;
+        if (template == null || template.type == CanvasTemplateType.blank) {
+          continue;
+        }
+        final Image? refImage =
+            (template.isReferenceImage && template.imagePath != null)
+            ? referenceImageCache?.getImage(template.imagePath!)
+            : null;
+        if (template.isReferenceImage && refImage == null) {
+          continue;
+        }
+
+        final bool useOpacityLayer = layer.opacity < 0.999;
+        if (useOpacityLayer) {
+          canvas.saveLayer(
+            viewportRect,
+            Paint()..color = Color.fromRGBO(0, 0, 0, layer.opacity),
+          );
+        }
+
+        canvas.save();
+        canvas.transform(matrix.storage);
+        templateRenderer.paintTemplate(
+          canvas: canvas,
+          visibleSceneRect: visibleSceneRect,
+          viewportSize: size,
+          template: template,
+          viewportScale: viewportScale,
+          referenceImage: refImage,
+        );
+        canvas.restore();
+
+        if (useOpacityLayer) {
+          canvas.restore();
+        }
+        continue;
+      }
+
+      final List<Stroke>? layerStrokes = strokesByLayer[layer.id];
+      if (layerStrokes == null || layerStrokes.isEmpty) {
+        continue;
+      }
+
+      final bool hasEraser = layerStrokes.any((Stroke s) => s.isEraser);
+      final bool needsSaveLayer = hasEraser || layer.opacity < 0.999;
+
+      if (needsSaveLayer) {
+        canvas.saveLayer(
+          viewportRect,
+          Paint()..color = Color.fromRGBO(0, 0, 0, layer.opacity),
+        );
+      }
+
+      canvas.save();
+      canvas.transform(matrix.storage);
+      for (final Stroke stroke in layerStrokes) {
+        renderer.paintStroke(canvas, stroke);
+      }
+      canvas.restore();
+
+      if (needsSaveLayer) {
+        canvas.restore();
+      }
+    }
+  }
+
+  void _paintFlatStrokes(Canvas canvas, Size size, List<Stroke> strokes) {
     if (strokes.isEmpty) {
       return;
     }
@@ -770,7 +893,10 @@ class CommittedStrokesPainter extends CustomPainter {
   bool shouldRepaint(covariant CommittedStrokesPainter oldDelegate) {
     return oldDelegate.controller != controller ||
         oldDelegate.transformationController != transformationController ||
-        oldDelegate.renderer != renderer;
+        oldDelegate.layerManager != layerManager ||
+        oldDelegate.referenceImageCache != referenceImageCache ||
+        oldDelegate.renderer != renderer ||
+        oldDelegate.templateRenderer != templateRenderer;
   }
 }
 
@@ -784,14 +910,14 @@ class ActiveStrokePainter extends CustomPainter {
     required this.controller,
     required this.backgroundColor,
     this.transformationController,
+    this.layerManager,
     this.renderer = const StrokeRenderer(),
   }) : super(
-         repaint: transformationController == null
-             ? controller.activeStrokeListenable
-             : Listenable.merge(<Listenable>[
-                 controller.activeStrokeListenable,
-                 transformationController,
-               ]),
+         repaint: Listenable.merge(<Listenable?>[
+           controller.activeStrokeListenable,
+           transformationController,
+           layerManager,
+         ]),
        );
 
   /// Controller providing the active stroke state.
@@ -803,6 +929,9 @@ class ActiveStrokePainter extends CustomPainter {
   /// Optional viewport transform applied before painting scene-space strokes.
   final TransformationController? transformationController;
 
+  /// Optional layer manager used to apply active layer opacity while drawing.
+  final LayerManager? layerManager;
+
   /// Renderer used to draw the active stroke.
   final StrokeRenderer renderer;
 
@@ -811,6 +940,27 @@ class ActiveStrokePainter extends CustomPainter {
     final ActiveStrokeState? active = controller.activeStrokeState;
     if (active == null) {
       return;
+    }
+
+    final DrawingLayer? targetLayer = layerManager?.getById(active.layerId);
+    if (targetLayer != null && (!targetLayer.isVisible || targetLayer.opacity <= 0.0)) {
+      return;
+    }
+
+    final double layerOpacity = targetLayer?.opacity ?? 1.0;
+    final bool hasVisibleLayersBelow = _hasVisibleLayersBelow(active.layerId);
+    final Color? eraserPreviewColor = active.isEraser
+        ? (hasVisibleLayersBelow
+              ? backgroundColor.withValues(alpha: 0.65)
+              : backgroundColor)
+        : null;
+
+    final bool useLayerOpacity = !active.isEraser && layerOpacity < 0.999;
+    if (useLayerOpacity) {
+      canvas.saveLayer(
+        Offset.zero & size,
+        Paint()..color = Color.fromRGBO(0, 0, 0, layerOpacity),
+      );
     }
 
     canvas.save();
@@ -827,10 +977,30 @@ class ActiveStrokePainter extends CustomPainter {
       brushType: active.brushType,
       isEraser: active.isEraser,
       opacity: active.opacity,
-      eraserFallbackColor: active.isEraser ? backgroundColor : null,
+      eraserFallbackColor: eraserPreviewColor,
     );
 
     canvas.restore();
+
+    if (useLayerOpacity) {
+      canvas.restore();
+    }
+  }
+
+  bool _hasVisibleLayersBelow(String layerId) {
+    final LayerManager? manager = layerManager;
+    if (manager == null) {
+      return false;
+    }
+    for (final DrawingLayer layer in manager.layers) {
+      if (layer.id == layerId) {
+        return false;
+      }
+      if (layer.isVisible && layer.opacity > 0.0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @override
@@ -838,6 +1008,7 @@ class ActiveStrokePainter extends CustomPainter {
     return oldDelegate.controller != controller ||
         oldDelegate.backgroundColor != backgroundColor ||
         oldDelegate.transformationController != transformationController ||
+        oldDelegate.layerManager != layerManager ||
         oldDelegate.renderer != renderer;
   }
 }

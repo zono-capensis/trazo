@@ -1,3 +1,5 @@
 export 'color_picker.dart';
 export 'floating_toolbar.dart';
+export 'layers_panel.dart';
 export 'stroke_settings_panel.dart';
+export 'templates_panel.dart';

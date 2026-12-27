@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:trazo/canvas/canvas.dart';
 import 'package:trazo/main.dart';
 import 'package:trazo/models/models.dart';
+import 'package:trazo/state/state.dart';
 import 'package:trazo/widgets/widgets.dart';
 
 void main() {
@@ -25,6 +26,8 @@ void main() {
       expect(find.byKey(const Key('undo_button')), findsOneWidget);
       expect(find.byKey(const Key('redo_button')), findsOneWidget);
       expect(find.byKey(const Key('clear_canvas_button')), findsOneWidget);
+      expect(find.byKey(const Key('layers_panel_button')), findsOneWidget);
+      expect(find.byKey(const Key('templates_panel_button')), findsOneWidget);
       expect(find.text('Solo lápiz'), findsOneWidget);
       expect(find.byIcon(Icons.edit), findsOneWidget);
 
@@ -114,6 +117,95 @@ void main() {
 
       expect(canvasWidget().controller!.strokes, isEmpty);
     });
+
+    testWidgets(
+      'blocks drawing on locked/hidden layers with subtle notice and supports templates & reference import',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          TrazoApp(
+            onPickReferenceImage: () async => '/tmp/mock_reference.png',
+          ),
+        );
+
+        DrawingCanvas canvasWidget() =>
+            tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+        // Open Layers panel and create a second layer.
+        await tester.tap(find.byKey(const Key('layers_panel_button')));
+        await tester.pumpAndSettle();
+        expect(find.byType(LayersPanel), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('add_layer_button')));
+        await tester.pump();
+
+        final LayerManager layerManager = canvasWidget().layerManager!;
+        final String secondLayerId = layerManager.activeLayerId;
+        expect(layerManager.layers, hasLength(2));
+
+        // Lock the active layer and close the panel.
+        await tester.tap(find.byKey(Key('layer_lock_$secondLayerId')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('layers_panel_button')));
+        await tester.pumpAndSettle();
+
+        // Attempting to draw with stylus on locked layer must be blocked.
+        final TestGesture blockedStylus = await tester.startGesture(
+          const Offset(200, 320),
+          kind: PointerDeviceKind.stylus,
+        );
+        await blockedStylus.moveTo(const Offset(280, 360));
+        await blockedStylus.up();
+        await tester.pump();
+
+        expect(canvasWidget().controller!.strokes, isEmpty);
+        expect(find.byKey(const Key('layer_blocked_banner')), findsOneWidget);
+
+        // Unlock layer and draw -> stroke belongs to secondLayerId.
+        layerManager.setLock(secondLayerId, false);
+        await tester.pump();
+
+        final TestGesture stylus = await tester.startGesture(
+          const Offset(200, 320),
+          kind: PointerDeviceKind.stylus,
+        );
+        await stylus.moveTo(const Offset(280, 360));
+        await stylus.up();
+        await tester.pump();
+
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+        expect(
+          canvasWidget().controller!.strokes.first.layerId,
+          equals(secondLayerId),
+        );
+
+        // Open Templates panel, select isometric grid and import reference image.
+        await tester.tap(find.byKey(const Key('templates_panel_button')));
+        await tester.pumpAndSettle();
+        expect(find.byType(TemplatesPanel), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('template_isometric')));
+        await tester.pump();
+        expect(
+          layerManager.activeVectorTemplateType,
+          equals(CanvasTemplateType.isometric),
+        );
+
+        await tester.tap(
+          find.byKey(const Key('import_reference_image_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(layerManager.referenceImageLayer, isNotNull);
+        expect(layerManager.referenceImageLayer!.isLocked, isTrue);
+        expect(
+          find.byKey(const Key('reference_image_opacity_slider')),
+          findsOneWidget,
+        );
+
+        // Advance past notice auto-dismiss timer so no pending timers remain.
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
   });
 
   group('DrawingCanvas input & palm rejection', () {

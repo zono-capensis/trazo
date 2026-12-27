@@ -1,4 +1,8 @@
+import 'dart:async' show Timer;
+
 import 'package:flutter/services.dart' show SystemChrome, SystemUiMode;
+import 'package:image_picker/image_picker.dart'
+    show ImagePicker, ImageSource, XFile;
 import 'package:material_ui/material_ui.dart';
 
 import 'canvas/canvas.dart';
@@ -12,10 +16,16 @@ void main() {
   runApp(const TrazoApp());
 }
 
+/// Callback signature for picking a local reference image file path.
+typedef ReferenceImagePicker = Future<String?> Function();
+
 /// Root widget for the Trazo collaborative drawing application.
 class TrazoApp extends StatelessWidget {
   /// Creates the root [TrazoApp].
-  const TrazoApp({super.key});
+  const TrazoApp({super.key, this.onPickReferenceImage});
+
+  /// Optional custom gallery picker callback (defaults to `image_picker`).
+  final ReferenceImagePicker? onPickReferenceImage;
 
   @override
   Widget build(BuildContext context) {
@@ -29,21 +39,28 @@ class TrazoApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      home: const CanvasScreen(),
+      home: CanvasScreen(onPickReferenceImage: onPickReferenceImage),
     );
   }
 }
 
-enum _ActivePopover { none, colorPicker, strokeSettings }
+enum _ActivePopover { none, colorPicker, strokeSettings, layers, templates }
 
-/// Fullscreen drawing screen hosting [DrawingCanvas], a compact floating
-/// toolbar, and non-intrusive popovers for color and brush settings.
+/// Fullscreen drawing screen hosting [DrawingCanvas], layered rendering,
+/// templates, a compact floating toolbar, and non-intrusive popovers.
 class CanvasScreen extends StatefulWidget {
   /// Creates a [CanvasScreen].
-  const CanvasScreen({super.key, this.localAuthorId = 'local-user'});
+  const CanvasScreen({
+    super.key,
+    this.localAuthorId = 'local-user',
+    this.onPickReferenceImage,
+  });
 
   /// Author identifier assigned to locally drawn strokes and undo/redo stacks.
   final String localAuthorId;
+
+  /// Optional override for picking a local reference image (useful for tests).
+  final ReferenceImagePicker? onPickReferenceImage;
 
   @override
   State<CanvasScreen> createState() => _CanvasScreenState();
@@ -52,11 +69,16 @@ class CanvasScreen extends StatefulWidget {
 class _CanvasScreenState extends State<CanvasScreen> {
   late final DrawingHistory _drawingHistory;
   late final DrawingController _drawingController;
+  final LayerManager _layerManager = LayerManager();
+  final ReferenceImageCache _referenceImageCache = ReferenceImageCache();
   final ToolController _toolController = ToolController();
   final TransformationController _transformationController =
       TransformationController();
+  final ImagePicker _imagePicker = ImagePicker();
 
   _ActivePopover _activePopover = _ActivePopover.none;
+  String? _blockedNoticeMessage;
+  Timer? _blockedNoticeTimer;
 
   @override
   void initState() {
@@ -67,8 +89,11 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
   @override
   void dispose() {
+    _blockedNoticeTimer?.cancel();
     _drawingController.dispose();
     _drawingHistory.dispose();
+    _layerManager.dispose();
+    _referenceImageCache.dispose();
     _toolController.dispose();
     _transformationController.dispose();
     super.dispose();
@@ -108,6 +133,51 @@ class _CanvasScreenState extends State<CanvasScreen> {
     }
   }
 
+  void _handleDrawBlocked(LayerDrawBlockReason reason) {
+    _blockedNoticeTimer?.cancel();
+    setState(() {
+      _blockedNoticeMessage = reason.message;
+    });
+    _blockedNoticeTimer = Timer(const Duration(milliseconds: 2200), () {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _blockedNoticeMessage = null;
+      });
+    });
+  }
+
+  void _handleDeleteLayer(String layerId) {
+    if (_layerManager.deleteLayer(layerId)) {
+      _drawingController.removeStrokesForLayer(layerId);
+    }
+  }
+
+  Future<void> _handleImportReferenceImage() async {
+    String? pickedPath;
+    if (widget.onPickReferenceImage != null) {
+      pickedPath = await widget.onPickReferenceImage!();
+    } else {
+      final XFile? picked = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+      );
+      pickedPath = picked?.path;
+    }
+
+    if (!mounted || pickedPath == null || pickedPath.isEmpty) {
+      return;
+    }
+
+    final String fileName = pickedPath.split('/').last;
+    _layerManager.addReferenceImageLayer(
+      imagePath: pickedPath,
+      name: fileName.isNotEmpty ? 'Ref: $fileName' : 'Imagen de referencia',
+      opacity: 0.5,
+    );
+    await _referenceImageCache.preload(pickedPath);
+  }
+
   Future<void> _confirmClearCanvas() async {
     _closePopovers();
     if (!_drawingHistory.hasStrokes) {
@@ -144,12 +214,15 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+
     return Scaffold(
       backgroundColor: const Color(0xFFFAFAFA),
       body: ListenableBuilder(
         listenable: Listenable.merge(<Listenable>[
           _toolController,
           _drawingHistory,
+          _layerManager,
         ]),
         builder: (BuildContext context, _) {
           return Stack(
@@ -158,6 +231,8 @@ class _CanvasScreenState extends State<CanvasScreen> {
               DrawingCanvas(
                 controller: _drawingController,
                 transformationController: _transformationController,
+                layerManager: _layerManager,
+                referenceImageCache: _referenceImageCache,
                 authorId: widget.localAuthorId,
                 brushType: _toolController.brushType,
                 strokeColor: _toolController.color,
@@ -165,6 +240,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
                 opacity: _toolController.opacity,
                 stylusOnly: _toolController.stylusOnly,
                 onStrokeCompleted: _handleStrokeCompleted,
+                onDrawBlocked: _handleDrawBlocked,
               ),
 
               // Transparent barrier to dismiss open popovers without smudging
@@ -203,11 +279,19 @@ class _CanvasScreenState extends State<CanvasScreen> {
                               _activePopover == _ActivePopover.colorPicker,
                           isStrokeSettingsOpen:
                               _activePopover == _ActivePopover.strokeSettings,
+                          isLayersPanelOpen:
+                              _activePopover == _ActivePopover.layers,
+                          isTemplatesPanelOpen:
+                              _activePopover == _ActivePopover.templates,
                           onBrushSelected: _handleBrushSelected,
                           onToggleColorPicker: () =>
                               _togglePopover(_ActivePopover.colorPicker),
                           onToggleStrokeSettings: () =>
                               _togglePopover(_ActivePopover.strokeSettings),
+                          onToggleLayersPanel: () =>
+                              _togglePopover(_ActivePopover.layers),
+                          onToggleTemplatesPanel: () =>
+                              _togglePopover(_ActivePopover.templates),
                           onUndo: _drawingController.undo,
                           onRedo: _drawingController.redo,
                           onClearCanvas: _confirmClearCanvas,
@@ -247,11 +331,72 @@ class _CanvasScreenState extends State<CanvasScreen> {
                               onOpacityChanged: _toolController.setOpacity,
                             ),
                           ),
+                        if (_activePopover == _ActivePopover.layers)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: LayersPanel(
+                              layerManager: _layerManager,
+                              onDeleteLayer: _handleDeleteLayer,
+                            ),
+                          ),
+                        if (_activePopover == _ActivePopover.templates)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: TemplatesPanel(
+                              layerManager: _layerManager,
+                              onImportReferenceImage:
+                                  _handleImportReferenceImage,
+                            ),
+                          ),
                       ],
                     ),
                   ),
                 ),
               ),
+
+              // Subtle visual notice when attempting to draw on a locked/hidden layer
+              if (_blockedNoticeMessage != null)
+                SafeArea(
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 18),
+                      child: IgnorePointer(
+                        child: Material(
+                          key: const Key('layer_blocked_banner'),
+                          color: colors.inverseSurface.withValues(alpha: 0.92),
+                          elevation: 4,
+                          shape: const StadiumBorder(),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.lock_outline,
+                                  size: 15,
+                                  color: colors.onInverseSurface,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  _blockedNoticeMessage!,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: colors.onInverseSurface,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           );
         },

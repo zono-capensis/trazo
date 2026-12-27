@@ -7,11 +7,13 @@ import 'package:trazo/state/drawing_history.dart';
 Stroke _makeStroke({
   required String id,
   required String authorId,
+  String layerId = DrawingLayer.defaultLayerId,
   int timestamp = 1000,
 }) {
   return Stroke(
     id: id,
     authorId: authorId,
+    layerId: layerId,
     points: const <StrokePoint>[
       StrokePoint(x: 10, y: 10, pressure: 0.5, tilt: 0.0, timestamp: 1000),
     ],
@@ -118,6 +120,51 @@ void main() {
       // Bob can still redo his stroke cleanly.
       expect(history.redo(authorId: 'bob'), equals(b1));
       expect(history.strokes, equals(<Stroke>[b1, a2]));
+    });
+
+    test('preserves stroke layerId on undo/redo and prunes deleted layers', () {
+      final DrawingHistory history = DrawingHistory(defaultAuthorId: 'alice');
+      addTearDown(history.dispose);
+
+      final Stroke aLayer1 = _makeStroke(
+        id: 'a-l1',
+        authorId: 'alice',
+        layerId: 'layer-1',
+        timestamp: 1,
+      );
+      final Stroke bLayer2 = _makeStroke(
+        id: 'b-l2',
+        authorId: 'bob',
+        layerId: 'layer-2',
+        timestamp: 2,
+      );
+      final Stroke aLayer2 = _makeStroke(
+        id: 'a-l2',
+        authorId: 'alice',
+        layerId: 'layer-2',
+        timestamp: 3,
+      );
+
+      history.recordStroke(aLayer1);
+      history.recordStroke(bLayer2);
+      history.recordStroke(aLayer2);
+
+      // Alice undoes her stroke on layer-2 without touching Bob or layer-1.
+      final Stroke? undone = history.undo();
+      expect(undone?.id, equals('a-l2'));
+      expect(undone?.layerId, equals('layer-2'));
+      expect(history.strokes, equals(<Stroke>[aLayer1, bLayer2]));
+
+      // Redoing restores the stroke onto layer-2.
+      final Stroke? redone = history.redo();
+      expect(redone?.layerId, equals('layer-2'));
+      expect(history.strokes, equals(<Stroke>[aLayer1, bLayer2, aLayer2]));
+
+      // Removing layer-2 prunes both authors' strokes on layer-2 only.
+      history.removeStrokesForLayer('layer-2');
+      expect(history.strokes, equals(<Stroke>[aLayer1]));
+      expect(history.canUndoFor('alice'), isTrue);
+      expect(history.canUndoFor('bob'), isFalse);
     });
   });
 }

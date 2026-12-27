@@ -21,9 +21,13 @@ class FloatingToolbar extends StatelessWidget {
     required this.hasStrokes,
     required this.isColorPickerOpen,
     required this.isStrokeSettingsOpen,
+    this.isLayersPanelOpen = false,
+    this.isTemplatesPanelOpen = false,
     required this.onBrushSelected,
     required this.onToggleColorPicker,
     required this.onToggleStrokeSettings,
+    this.onToggleLayersPanel,
+    this.onToggleTemplatesPanel,
     required this.onUndo,
     required this.onRedo,
     required this.onClearCanvas,
@@ -60,6 +64,12 @@ class FloatingToolbar extends StatelessWidget {
   /// Whether the stroke width/opacity popover is currently visible.
   final bool isStrokeSettingsOpen;
 
+  /// Whether the layers panel is currently visible.
+  final bool isLayersPanelOpen;
+
+  /// Whether the templates panel is currently visible.
+  final bool isTemplatesPanelOpen;
+
   /// Called when a brush icon is tapped.
   final ValueChanged<BrushType> onBrushSelected;
 
@@ -68,6 +78,12 @@ class FloatingToolbar extends StatelessWidget {
 
   /// Called when the stroke settings button is tapped.
   final VoidCallback onToggleStrokeSettings;
+
+  /// Called when the layers panel button is tapped.
+  final VoidCallback? onToggleLayersPanel;
+
+  /// Called when the templates panel button is tapped.
+  final VoidCallback? onToggleTemplatesPanel;
 
   /// Called when the undo button is tapped.
   final VoidCallback onUndo;
@@ -250,6 +266,27 @@ class FloatingToolbar extends StatelessWidget {
               enabled: hasStrokes,
               onTap: onClearCanvas,
             ),
+
+            if (onToggleLayersPanel != null ||
+                onToggleTemplatesPanel != null) ...<Widget>[
+              const _ToolbarDivider(),
+              if (onToggleLayersPanel != null)
+                _BrushButton(
+                  buttonKey: const Key('layers_panel_button'),
+                  icon: Icons.layers_outlined,
+                  tooltip: 'Capas',
+                  isSelected: isLayersPanelOpen,
+                  onTap: onToggleLayersPanel!,
+                ),
+              if (onToggleTemplatesPanel != null)
+                _BrushButton(
+                  buttonKey: const Key('templates_panel_button'),
+                  icon: Icons.grid_on_outlined,
+                  tooltip: 'Plantillas',
+                  isSelected: isTemplatesPanelOpen,
+                  onTap: onToggleTemplatesPanel!,
+                ),
+            ],
 
             const _ToolbarDivider(),
 

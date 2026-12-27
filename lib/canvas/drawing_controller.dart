@@ -4,6 +4,7 @@ import 'dart:ui' show Color;
 import 'package:flutter/foundation.dart' show ChangeNotifier, Listenable;
 
 import '../models/brush_type.dart';
+import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../state/drawing_history.dart';
@@ -14,6 +15,7 @@ class ActiveStrokeState {
   ActiveStrokeState({
     required this.id,
     required this.authorId,
+    required this.layerId,
     required this.color,
     required this.baseWidth,
     required this.brushType,
@@ -25,6 +27,7 @@ class ActiveStrokeState {
 
   final String id;
   final String authorId;
+  final String layerId;
   final Color color;
   final double baseWidth;
   final BrushType brushType;
@@ -49,6 +52,7 @@ class ActiveStrokeState {
     return Stroke(
       id: id,
       authorId: authorId,
+      layerId: layerId,
       points: _points,
       color: color,
       baseWidth: baseWidth,
@@ -121,9 +125,10 @@ class DrawingController {
     _committedNotifier.notify();
   }
 
-  /// Begins a new active stroke.
+  /// Begins a new active stroke on [layerId].
   void startStroke({
     required String authorId,
+    String layerId = DrawingLayer.defaultLayerId,
     required Color color,
     required double baseWidth,
     required StrokePoint initialPoint,
@@ -141,6 +146,7 @@ class DrawingController {
     _activeState = ActiveStrokeState(
       id: id ?? Stroke.generateId(),
       authorId: authorId,
+      layerId: layerId,
       color: color,
       baseWidth: baseWidth,
       brushType: resolvedBrush,
@@ -191,6 +197,16 @@ class DrawingController {
   /// Appends an already constructed [Stroke] directly to [history].
   void addStroke(Stroke stroke) {
     _history.recordStroke(stroke);
+  }
+
+  /// Removes all strokes belonging to [layerId], cancelling any active stroke
+  /// on that layer.
+  void removeStrokesForLayer(String layerId) {
+    if (_activeState?.layerId == layerId) {
+      _activeState = null;
+      _activeNotifier.notify();
+    }
+    _history.removeStrokesForLayer(layerId);
   }
 
   /// Undoes the most recent stroke for [authorId] (defaults to history's

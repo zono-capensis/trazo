@@ -121,6 +121,28 @@ class DrawingHistory extends ChangeNotifier {
     return _findStrokeById(strokeId);
   }
 
+  /// Removes all strokes belonging to [layerId] from the timeline and from
+  /// every author's undo/redo stacks (used when a layer is deleted).
+  void removeStrokesForLayer(String layerId) {
+    final Set<String> removedIds = <String>{
+      for (final Stroke stroke in _timeline)
+        if (stroke.layerId == layerId) stroke.id,
+    };
+    if (removedIds.isEmpty) {
+      return;
+    }
+
+    _timeline.removeWhere((Stroke stroke) => removedIds.contains(stroke.id));
+    _hiddenStrokeIds.removeAll(removedIds);
+    for (final List<String> stack in _undoStacks.values) {
+      stack.removeWhere(removedIds.contains);
+    }
+    for (final List<String> stack in _redoStacks.values) {
+      stack.removeWhere(removedIds.contains);
+    }
+    _invalidateAndNotify();
+  }
+
   /// Clears all strokes and resets undo/redo stacks for all authors.
   void clear() {
     final bool hadData =

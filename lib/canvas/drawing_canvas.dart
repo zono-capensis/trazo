@@ -14,10 +14,13 @@ import 'package:flutter/gestures.dart'
 import 'package:flutter/widgets.dart';
 
 import '../models/brush_type.dart';
+import '../models/drawing_layer.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
+import '../state/layer_manager.dart';
 import 'drawing_controller.dart';
 import 'pressure_normalizer.dart';
+import 'reference_image_cache.dart';
 import 'stroke_painter.dart';
 
 /// Full-featured local drawing canvas optimized for Android tablets with
@@ -38,6 +41,8 @@ class DrawingCanvas extends StatefulWidget {
     super.key,
     this.controller,
     this.transformationController,
+    this.layerManager,
+    this.referenceImageCache,
     this.pressureNormalizer = const PressureNormalizer(),
     this.stylusOnly = true,
     this.authorId = 'local-user',
@@ -49,6 +54,7 @@ class DrawingCanvas extends StatefulWidget {
     this.minScale = 0.5,
     this.maxScale = 5.0,
     this.onStrokeCompleted,
+    this.onDrawBlocked,
   }) : assert(baseWidth > 0.0),
        assert(opacity >= 0.0 && opacity <= 1.0),
        assert(minScale > 0.0),
@@ -59,6 +65,13 @@ class DrawingCanvas extends StatefulWidget {
 
   /// Optional external viewport transform controller for zoom and pan.
   final TransformationController? transformationController;
+
+  /// Optional layer manager governing z-order, visibility, lock, opacity, and
+  /// template layers.
+  final LayerManager? layerManager;
+
+  /// Optional decoded image cache for imported reference image layers.
+  final ReferenceImageCache? referenceImageCache;
 
   /// Normalizer mapping raw stylus pressure to normalized pressure and widths.
   final PressureNormalizer pressureNormalizer;
@@ -94,6 +107,10 @@ class DrawingCanvas extends StatefulWidget {
 
   /// Optional callback invoked whenever a stroke is completed and committed.
   final ValueChanged<Stroke>? onStrokeCompleted;
+
+  /// Optional callback invoked when the user attempts to draw or erase on a
+  /// hidden, locked, or template layer.
+  final ValueChanged<LayerDrawBlockReason>? onDrawBlocked;
 
   @override
   State<DrawingCanvas> createState() => _DrawingCanvasState();
@@ -261,6 +278,15 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
   }
 
   void _startDrawingWithEvent(PointerDownEvent event) {
+    final LayerManager? manager = widget.layerManager;
+    if (manager != null) {
+      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      if (reason != null) {
+        widget.onDrawBlocked?.call(reason);
+        return;
+      }
+    }
+
     _endViewportGesture();
     _activeDrawingPointerId = event.pointer;
     _activeDrawingPointerKind = event.kind;
@@ -275,6 +301,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
     final StrokePoint initialPoint = _createStrokePoint(event);
     _controller.startStroke(
       authorId: widget.authorId,
+      layerId: manager?.activeLayerId ?? DrawingLayer.defaultLayerId,
       color: widget.strokeColor,
       baseWidth: widget.baseWidth,
       brushType: activeBrush,
@@ -505,6 +532,8 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                   painter: CommittedStrokesPainter(
                     controller: _controller,
                     transformationController: _transformController,
+                    layerManager: widget.layerManager,
+                    referenceImageCache: widget.referenceImageCache,
                     renderer: _strokeRenderer,
                   ),
                 ),
@@ -517,6 +546,7 @@ class _DrawingCanvasState extends State<DrawingCanvas> {
                     controller: _controller,
                     backgroundColor: widget.backgroundColor,
                     transformationController: _transformController,
+                    layerManager: widget.layerManager,
                     renderer: _strokeRenderer,
                   ),
                 ),

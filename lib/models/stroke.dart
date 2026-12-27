@@ -4,6 +4,7 @@ import 'dart:ui' show Color;
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
 import 'brush_type.dart';
+import 'drawing_layer.dart';
 import 'stroke_point.dart';
 
 /// An immutable drawing or eraser stroke composed of ordered [StrokePoint]s.
@@ -23,6 +24,7 @@ class Stroke {
   Stroke({
     required this.id,
     required this.authorId,
+    this.layerId = DrawingLayer.defaultLayerId,
     required List<StrokePoint> points,
     required this.color,
     required this.baseWidth,
@@ -39,8 +41,8 @@ class Stroke {
 
   /// Deserializes a [Stroke] from a JSON map.
   ///
-  /// Remains backward-compatible with Module 2 payloads that do not include
-  /// `brushType` or `opacity`.
+  /// Remains backward-compatible with earlier payloads that do not include
+  /// `brushType`, `opacity`, or `layerId`.
   factory Stroke.fromJson(Map<String, dynamic> json) {
     final List<dynamic> rawPoints = json['points'] as List<dynamic>;
     final List<StrokePoint> parsedPoints = rawPoints
@@ -60,10 +62,13 @@ class Stroke {
     final double resolvedOpacity = json['opacity'] != null
         ? (json['opacity'] as num).toDouble().clamp(0.0, 1.0)
         : 1.0;
+    final String resolvedLayerId =
+        (json['layerId'] as String?) ?? DrawingLayer.defaultLayerId;
 
     return Stroke(
       id: json['id'] as String,
       authorId: json['authorId'] as String,
+      layerId: resolvedLayerId,
       points: parsedPoints,
       color: Color((json['color'] as num).toInt()),
       baseWidth: (json['baseWidth'] as num).toDouble(),
@@ -104,6 +109,9 @@ class Stroke {
   /// Identifier of the user/device that created this stroke.
   final String authorId;
 
+  /// Identifier of the [DrawingLayer] that owns this stroke.
+  final String layerId;
+
   /// Ordered, unmodifiable list of sampled points forming the stroke.
   final List<StrokePoint> points;
 
@@ -134,6 +142,7 @@ class Stroke {
   Stroke copyWith({
     String? id,
     String? authorId,
+    String? layerId,
     List<StrokePoint>? points,
     Color? color,
     double? baseWidth,
@@ -149,6 +158,7 @@ class Stroke {
     return Stroke(
       id: id ?? this.id,
       authorId: authorId ?? this.authorId,
+      layerId: layerId ?? this.layerId,
       points: points ?? this.points,
       color: color ?? this.color,
       baseWidth: baseWidth ?? this.baseWidth,
@@ -164,6 +174,7 @@ class Stroke {
     return <String, dynamic>{
       'id': id,
       'authorId': authorId,
+      'layerId': layerId,
       'points': points
           .map<Map<String, dynamic>>((StrokePoint point) => point.toJson())
           .toList(growable: false),
@@ -184,6 +195,7 @@ class Stroke {
     return other is Stroke &&
         other.id == id &&
         other.authorId == authorId &&
+        other.layerId == layerId &&
         listEquals<StrokePoint>(other.points, points) &&
         other.color == color &&
         other.baseWidth == baseWidth &&
@@ -197,6 +209,7 @@ class Stroke {
   int get hashCode => Object.hash(
     id,
     authorId,
+    layerId,
     Object.hashAll(points),
     color,
     baseWidth,
@@ -208,7 +221,8 @@ class Stroke {
 
   @override
   String toString() {
-    return 'Stroke(id: $id, authorId: $authorId, points: ${points.length}, '
+    return 'Stroke(id: $id, authorId: $authorId, layerId: $layerId, '
+        'points: ${points.length}, '
         'color: ${color.toARGB32().toRadixString(16)}, '
         'baseWidth: $baseWidth, brushType: ${brushType.name}, '
         'isEraser: $isEraser, opacity: $opacity, timestamp: $timestamp)';
