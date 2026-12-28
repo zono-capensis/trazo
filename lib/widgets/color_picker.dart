@@ -1,9 +1,16 @@
-import 'package:flutter/services.dart' show FilteringTextInputFormatter, LengthLimitingTextInputFormatter, TextInputFormatter;
+import 'package:flutter/services.dart'
+    show
+        FilteringTextInputFormatter,
+        LengthLimitingTextInputFormatter,
+        TextInputFormatter;
 import 'package:material_ui/material_ui.dart';
+
+import '../models/color_palette.dart';
 
 /// Floating color picker panel featuring:
 /// - Quick-access curated color swatches
 /// - Recent colors row updated as new colors are used
+/// - Persistent user-saved [ColorPalette]s (create, save color, remove color/palette)
 /// - Free HSV picker (2D Saturation/Value canvas + Hue/Saturation/Value sliders)
 /// - Live HEX (`#RRGGBB`) input field
 class ColorPickerPanel extends StatefulWidget {
@@ -14,6 +21,11 @@ class ColorPickerPanel extends StatefulWidget {
     required this.recentColors,
     required this.onColorChanged,
     required this.onColorCommitted,
+    this.savedPalettes = const <ColorPalette>[],
+    this.onCreatePalette,
+    this.onAddColorToPalette,
+    this.onRemoveColorFromPalette,
+    this.onDeletePalette,
   });
 
   /// Currently selected ink color.
@@ -27,6 +39,21 @@ class ColorPickerPanel extends StatefulWidget {
 
   /// Fired when a color choice is finalized (swatch tap, valid HEX, drag end).
   final ValueChanged<Color> onColorCommitted;
+
+  /// Globally persisted user color palettes.
+  final List<ColorPalette> savedPalettes;
+
+  /// Creates a new saved palette with the entered name.
+  final ValueChanged<String>? onCreatePalette;
+
+  /// Saves a color into the specified palette.
+  final void Function(String paletteId, Color color)? onAddColorToPalette;
+
+  /// Removes a color from the specified palette.
+  final void Function(String paletteId, Color color)? onRemoveColorFromPalette;
+
+  /// Deletes the specified saved palette.
+  final ValueChanged<String>? onDeletePalette;
 
   /// Curated quick-access palette optimized for sketching, notes, and
   /// collaborative whiteboarding.
@@ -73,8 +100,10 @@ class ColorPickerPanel extends StatefulWidget {
 class _ColorPickerPanelState extends State<ColorPickerPanel> {
   late HSVColor _hsv;
   late TextEditingController _hexController;
+  final TextEditingController _paletteNameController = TextEditingController();
   final FocusNode _hexFocusNode = FocusNode();
   bool _hexHasError = false;
+  bool _creatingPalette = false;
 
   @override
   void initState() {
@@ -109,8 +138,21 @@ class _ColorPickerPanelState extends State<ColorPickerPanel> {
   @override
   void dispose() {
     _hexController.dispose();
+    _paletteNameController.dispose();
     _hexFocusNode.dispose();
     super.dispose();
+  }
+
+  void _submitNewPalette() {
+    final String name = _paletteNameController.text.trim();
+    if (name.isEmpty) {
+      return;
+    }
+    widget.onCreatePalette?.call(name);
+    setState(() {
+      _paletteNameController.clear();
+      _creatingPalette = false;
+    });
   }
 
   void _updateHsv(HSVColor next, {bool commit = false}) {
@@ -369,6 +411,242 @@ class _ColorPickerPanelState extends State<ColorPickerPanel> {
                 onChangeEnd: (double v) =>
                     _updateHsv(_hsv.withValue(v), commit: true),
               ),
+
+              if (widget.onCreatePalette != null ||
+                  widget.savedPalettes.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 14),
+                Divider(
+                  height: 1,
+                  color: colors.outlineVariant.withValues(alpha: 0.55),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: _SectionLabel(
+                        label: 'Paletas guardadas',
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                    if (widget.onCreatePalette != null)
+                      TextButton.icon(
+                        key: const Key('create_palette_button'),
+                        onPressed: () {
+                          setState(() {
+                            _creatingPalette = !_creatingPalette;
+                            if (!_creatingPalette) {
+                              _paletteNameController.clear();
+                            }
+                          });
+                        },
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        icon: Icon(
+                          _creatingPalette ? Icons.close : Icons.add,
+                          size: 14,
+                        ),
+                        label: Text(
+                          _creatingPalette ? 'Cancelar' : 'Nueva',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                  ],
+                ),
+                if (_creatingPalette) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: SizedBox(
+                          height: 36,
+                          child: TextField(
+                            key: const Key('new_palette_name_input'),
+                            controller: _paletteNameController,
+                            onSubmitted: (_) => _submitNewPalette(),
+                            style: const TextStyle(fontSize: 12),
+                            decoration: InputDecoration(
+                              hintText: 'Nombre de la paleta',
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton(
+                        key: const Key('confirm_create_palette_button'),
+                        onPressed: _submitNewPalette,
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text(
+                          'Crear',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (widget.savedPalettes.isEmpty && !_creatingPalette)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Crea una paleta para guardar tus colores favoritos.',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                else
+                  ...widget.savedPalettes.map<Widget>((ColorPalette palette) {
+                    return Container(
+                      key: Key('saved_palette_${palette.id}'),
+                      margin: const EdgeInsets.only(top: 8),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: colors.outlineVariant.withValues(alpha: 0.55),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  palette.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.onSurface,
+                                  ),
+                                ),
+                              ),
+                              if (widget.onAddColorToPalette != null)
+                                Tooltip(
+                                  message: 'Guardar color actual en esta paleta',
+                                  child: InkWell(
+                                    key: Key('palette_add_color_${palette.id}'),
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () => widget.onAddColorToPalette!(
+                                      palette.id,
+                                      previewColor,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Icon(
+                                        Icons.add_circle_outline,
+                                        size: 16,
+                                        color: colors.primary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              if (widget.onDeletePalette != null)
+                                Tooltip(
+                                  message: 'Eliminar paleta',
+                                  child: InkWell(
+                                    key: Key('palette_delete_${palette.id}'),
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () =>
+                                        widget.onDeletePalette!(palette.id),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Icon(
+                                        Icons.delete_outline,
+                                        size: 16,
+                                        color: colors.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          if (palette.colors.isEmpty)
+                            Text(
+                              'Sin colores aún — toca + para guardar el actual.',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: colors.onSurfaceVariant,
+                              ),
+                            )
+                          else
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: palette.colorValues
+                                  .map<Widget>((Color color) {
+                                    final String hex =
+                                        ColorPickerPanel.formatHex(color);
+                                    return Stack(
+                                      clipBehavior: Clip.none,
+                                      children: <Widget>[
+                                        _ColorSwatchDot(
+                                          color: color,
+                                          isSelected:
+                                              color.toARGB32() ==
+                                              previewColor.toARGB32(),
+                                          size: 26,
+                                          onTap: () => _selectSwatch(color),
+                                        ),
+                                        if (widget.onRemoveColorFromPalette !=
+                                            null)
+                                          Positioned(
+                                            right: -4,
+                                            top: -4,
+                                            child: GestureDetector(
+                                              key: Key(
+                                                'palette_remove_color_${palette.id}_$hex',
+                                              ),
+                                              onTap: () =>
+                                                  widget.onRemoveColorFromPalette!(
+                                                    palette.id,
+                                                    color,
+                                                  ),
+                                              child: Container(
+                                                width: 13,
+                                                height: 13,
+                                                decoration: BoxDecoration(
+                                                  color: colors.surface,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: colors.outlineVariant,
+                                                  ),
+                                                ),
+                                                child: Icon(
+                                                  Icons.close,
+                                                  size: 9,
+                                                  color: colors.onSurfaceVariant,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    );
+                                  })
+                                  .toList(growable: false),
+                            ),
+                        ],
+                      ),
+                    );
+                  }),
+              ],
             ],
           ),
         ),

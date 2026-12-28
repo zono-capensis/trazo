@@ -81,6 +81,7 @@ class ToolController extends ChangeNotifier {
          BrushType.pen: const BrushPreset(strokeWidth: 3.5, opacity: 1.0),
          BrushType.pencil: const BrushPreset(strokeWidth: 4.0, opacity: 0.85),
          BrushType.marker: const BrushPreset(strokeWidth: 18.0, opacity: 0.50),
+         BrushType.airbrush: const BrushPreset(strokeWidth: 26.0, opacity: 0.45),
          BrushType.eraser: const BrushPreset(strokeWidth: 8.0, opacity: 1.0),
        };
 

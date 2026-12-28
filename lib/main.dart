@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'canvas/canvas.dart';
 import 'export/export.dart';
 import 'models/models.dart';
+import 'screens/timelapse_screen.dart';
 import 'state/state.dart';
 import 'storage/storage.dart';
 import 'sync/sync.dart';
@@ -31,6 +32,7 @@ class TrazoApp extends StatelessWidget {
     this.onPickReferenceImage,
     this.syncService,
     this.canvasRepository,
+    this.paletteRepository,
     this.offlineSyncQueue,
     this.canvasExporter,
     this.toolbarLayoutController,
@@ -46,6 +48,9 @@ class TrazoApp extends StatelessWidget {
 
   /// Optional injected [CanvasRepository] (defaults to [FileCanvasRepository]).
   final CanvasRepository? canvasRepository;
+
+  /// Optional injected [ColorPaletteRepository] (defaults to local JSON file).
+  final ColorPaletteRepository? paletteRepository;
 
   /// Optional injected [OfflineSyncQueue] (defaults to persistent file store).
   final OfflineSyncQueue? offlineSyncQueue;
@@ -114,6 +119,7 @@ class TrazoApp extends StatelessWidget {
         onPickReferenceImage: onPickReferenceImage,
         syncService: syncService,
         canvasRepository: canvasRepository,
+        paletteRepository: paletteRepository,
         offlineSyncQueue: offlineSyncQueue,
         canvasExporter: canvasExporter,
         toolbarLayoutController: toolbarLayoutController,
@@ -145,6 +151,7 @@ class CanvasScreen extends StatefulWidget {
     this.onPickReferenceImage,
     this.syncService,
     this.canvasRepository,
+    this.paletteRepository,
     this.offlineSyncQueue,
     this.canvasExporter,
     this.toolbarLayoutController,
@@ -162,6 +169,9 @@ class CanvasScreen extends StatefulWidget {
 
   /// Optional injected [CanvasRepository] (defaults to local JSON files).
   final CanvasRepository? canvasRepository;
+
+  /// Optional injected [ColorPaletteRepository] (defaults to local JSON file).
+  final ColorPaletteRepository? paletteRepository;
 
   /// Optional injected persistent [OfflineSyncQueue].
   final OfflineSyncQueue? offlineSyncQueue;
@@ -194,6 +204,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
   final ImagePicker _imagePicker = ImagePicker();
 
   late final CanvasRepository _repository;
+  late final ColorPaletteController _paletteController;
   late final AutoSaveController _autoSaveController;
   late final CanvasExporter _exporter;
   late final bool _ownsToolbarLayout;
@@ -227,6 +238,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
     _drawingController = DrawingController(history: _drawingHistory);
 
     _repository = widget.canvasRepository ?? FileCanvasRepository();
+    _paletteController = ColorPaletteController(
+      repository: widget.paletteRepository,
+    );
     _autoSaveController = AutoSaveController(
       repository: _repository,
       snapshotBuilder: _buildDocumentSnapshot,
@@ -258,6 +272,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     );
 
     _initializePersistence();
+    _paletteController.load();
   }
 
   Future<void> _initializePersistence() async {
@@ -335,6 +350,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
     _referenceImageCache.dispose();
     _fillImageCache.dispose();
     _selectionController.dispose();
+    _paletteController.dispose();
     _toolController.dispose();
     _transformationController.dispose();
     super.dispose();
@@ -705,6 +721,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       builder: (BuildContext dialogContext) {
         return ExportDialog(
           logicalSize: viewportSize,
+          activeLayerName: _layerManager.activeLayer.name,
           onSave: (ExportOptions options) async {
             final ExportResult result = await _exporter.renderToBytes(
               layers: _layerManager.layers,
@@ -713,6 +730,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
               logicalSize: viewportSize,
               options: options,
               documentTitle: _currentDocumentTitle,
+              activeLayerId: _layerManager.activeLayerId,
               referenceImageCache: _referenceImageCache,
               fillImageCache: _fillImageCache,
             );
@@ -727,12 +745,27 @@ class _CanvasScreenState extends State<CanvasScreen> {
               logicalSize: viewportSize,
               options: options,
               documentTitle: _currentDocumentTitle,
+              activeLayerId: _layerManager.activeLayerId,
               referenceImageCache: _referenceImageCache,
               fillImageCache: _fillImageCache,
             );
           },
         );
       },
+    );
+  }
+
+  Future<void> _openTimelapsePlayer() async {
+    _closePopovers();
+    _selectionController.clearSelection();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) => TimelapseScreen(
+          layers: _layerManager.layers,
+          strokes: _drawingHistory.strokes,
+          title: _currentDocumentTitle,
+        ),
+      ),
     );
   }
 
@@ -869,6 +902,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       _ActivePopover.colorPicker => ColorPickerPanel(
         selectedColor: _toolController.color,
         recentColors: _toolController.recentColors,
+        savedPalettes: _paletteController.palettes,
         onColorChanged: (Color color) {
           _toolController.selectColor(color, switchFromEraser: true);
           _syncCoordinator.setLocalCursorColor(color);
@@ -880,6 +914,21 @@ class _CanvasScreenState extends State<CanvasScreen> {
             switchFromEraser: true,
           );
           _syncCoordinator.setLocalCursorColor(color);
+        },
+        onCreatePalette: (String name) {
+          _paletteController.createPalette(
+            name,
+            initialColors: <Color>[_toolController.color],
+          );
+        },
+        onAddColorToPalette: (String paletteId, Color color) {
+          _paletteController.addColorToPalette(paletteId, color);
+        },
+        onRemoveColorFromPalette: (String paletteId, Color color) {
+          _paletteController.removeColorFromPalette(paletteId, color);
+        },
+        onDeletePalette: (String paletteId) {
+          _paletteController.deletePalette(paletteId);
         },
       ),
       _ActivePopover.strokeSettings => StrokeSettingsPanel(
@@ -961,6 +1010,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
         axis: isVertical ? Axis.vertical : Axis.horizontal,
         onOpenProjectsGallery: _openProjectsGallery,
         onOpenExportDialog: _openExportDialog,
+        onOpenTimelapse: _openTimelapsePlayer,
         onToggleZenMode: _handleToggleZenMode,
         onDragStart: _handleToolbarDragStart,
         onDragUpdate: _handleToolbarDragUpdate,
@@ -1110,6 +1160,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
       body: ListenableBuilder(
         listenable: Listenable.merge(<Listenable>[
           _toolController,
+          _paletteController,
           _drawingHistory,
           _layerManager,
           _selectionController,

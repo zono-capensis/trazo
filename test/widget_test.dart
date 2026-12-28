@@ -8,6 +8,7 @@ import 'package:trazo/canvas/canvas.dart';
 import 'package:trazo/export/export.dart';
 import 'package:trazo/main.dart';
 import 'package:trazo/models/models.dart';
+import 'package:trazo/screens/timelapse_screen.dart';
 import 'package:trazo/state/state.dart';
 import 'package:trazo/storage/storage.dart';
 import 'package:trazo/sync/sync.dart';
@@ -25,6 +26,7 @@ class _StubCanvasExporter extends CanvasExporter {
     required Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
+    String? activeLayerId,
     ReferenceImageCache? referenceImageCache,
     FillImageCache? fillImageCache,
   }) async {
@@ -1171,6 +1173,115 @@ void main() {
 
         // Advance past status notice auto-dismiss timer cleanly.
         await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
+    testWidgets(
+      'supports airbrush tool, saved color palettes, SVG active-layer export options, and Timelapse playback',
+      (WidgetTester tester) async {
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final InMemoryColorPaletteRepository paletteRepo =
+            InMemoryColorPaletteRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        final _StubCanvasExporter exporter = _StubCanvasExporter();
+        addTearDown(offlineQueue.dispose);
+
+        await tester.pumpWidget(
+          TrazoApp(
+            canvasRepository: repository,
+            paletteRepository: paletteRepo,
+            offlineSyncQueue: offlineQueue,
+            canvasExporter: exporter,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        DrawingCanvas canvasWidget() =>
+            tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+        // 1. Select Airbrush tool and draw a stroke.
+        await tester.ensureVisible(find.byKey(const Key('brush_airbrush')));
+        await tester.tap(find.byKey(const Key('brush_airbrush')));
+        await tester.pump();
+
+        final TestGesture airStylus = await tester.startGesture(
+          const Offset(200, 260),
+          kind: PointerDeviceKind.stylus,
+        );
+        await airStylus.moveTo(const Offset(290, 290));
+        await airStylus.up();
+        await tester.pump();
+
+        expect(canvasWidget().controller!.strokes, hasLength(1));
+        expect(
+          canvasWidget().controller!.strokes.first.brushType,
+          equals(BrushType.airbrush),
+        );
+
+        // 2. Open ColorPickerPanel, create a saved palette, and verify persistence.
+        await tester.ensureVisible(
+          find.byKey(const Key('color_picker_button')),
+        );
+        await tester.tap(find.byKey(const Key('color_picker_button')));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(
+          find.byKey(const Key('create_palette_button')),
+        );
+        await tester.tap(find.byKey(const Key('create_palette_button')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('new_palette_name_input')),
+          'Paisaje',
+        );
+        await tester.tap(
+          find.byKey(const Key('confirm_create_palette_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Paisaje'), findsOneWidget);
+        expect(await paletteRepo.loadPalettes(), hasLength(1));
+
+        // 3. Open ExportDialog, choose SVG + Active layer only, and save via stub.
+        await tester.ensureVisible(
+          find.byKey(const Key('export_canvas_button')),
+        );
+        await tester.tap(find.byKey(const Key('export_canvas_button')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('export_format_svg')));
+        await tester.tap(find.byKey(const Key('export_scope_active')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('export_save_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(exporter.lastOptions?.format, equals(ExportFormat.svg));
+        expect(
+          exporter.lastOptions?.layerScope,
+          equals(ExportLayerScope.activeLayerOnly),
+        );
+        expect(find.textContaining('.svg'), findsOneWidget);
+
+        // Close ExportDialog.
+        await tester.tap(find.byTooltip('Cerrar'));
+        await tester.pumpAndSettle();
+
+        // 4. Open Timelapse player, switch speed to 4x, pause, scrub, and close.
+        await tester.ensureVisible(find.byKey(const Key('timelapse_button')));
+        await tester.tap(find.byKey(const Key('timelapse_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(find.byType(TimelapseScreen), findsOneWidget);
+        await tester.tap(find.byKey(const Key('timelapse_speed_4x')));
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tap(find.byKey(const Key('timelapse_play_pause_button')));
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tap(find.byKey(const Key('timelapse_close_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TimelapseScreen), findsNothing);
       },
     );
   });

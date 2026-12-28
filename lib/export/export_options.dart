@@ -2,10 +2,11 @@ import 'dart:ui' show Color;
 
 import 'package:flutter/foundation.dart' show immutable;
 
-/// Supported raster image output formats for canvas export.
+/// Supported output formats for canvas export (raster PNG/JPG and vector SVG).
 enum ExportFormat {
   png(extension: 'png', mimeType: 'image/png', label: 'PNG'),
-  jpg(extension: 'jpg', mimeType: 'image/jpeg', label: 'JPG');
+  jpg(extension: 'jpg', mimeType: 'image/jpeg', label: 'JPG'),
+  svg(extension: 'svg', mimeType: 'image/svg+xml', label: 'SVG');
 
   const ExportFormat({
     required this.extension,
@@ -23,7 +24,24 @@ enum ExportFormat {
   final String label;
 
   /// Whether this format supports an alpha (transparency) channel.
-  bool get supportsTransparency => this == ExportFormat.png;
+  bool get supportsTransparency => this != ExportFormat.jpg;
+
+  /// Whether this format is resolution-independent vector output.
+  bool get isVector => this == ExportFormat.svg;
+}
+
+/// Which layers are included in an export.
+enum ExportLayerScope {
+  /// Export all currently visible layers in z-order.
+  allVisible('Todas las visibles'),
+
+  /// Export only the currently active layer.
+  activeLayerOnly('Solo capa activa');
+
+  const ExportLayerScope(this.label);
+
+  /// Human-readable Spanish label.
+  final String label;
 }
 
 /// Resolution scale multipliers supported in the export dialog.
@@ -47,17 +65,21 @@ class ExportOptions {
   const ExportOptions({
     this.format = ExportFormat.png,
     this.scale = ExportScale.x1,
+    this.layerScope = ExportLayerScope.allVisible,
     this.includeBackground = true,
     this.includeTemplates = true,
     this.backgroundColor = const Color(0xFFFAFAFA),
     this.jpgQuality = 92,
   }) : assert(jpgQuality >= 1 && jpgQuality <= 100);
 
-  /// Target file format (`PNG` or `JPG`).
+  /// Target file format (`PNG`, `JPG`, or `SVG`).
   final ExportFormat format;
 
-  /// Output resolution scale (`1x` or `2x`).
+  /// Output resolution scale (`1x` or `2x`, ignored for vector SVG).
   final ExportScale scale;
+
+  /// Whether to export all visible layers or only the currently active layer.
+  final ExportLayerScope layerScope;
 
   /// Whether to paint [backgroundColor] behind the strokes.
   ///
@@ -82,6 +104,7 @@ class ExportOptions {
   ExportOptions copyWith({
     ExportFormat? format,
     ExportScale? scale,
+    ExportLayerScope? layerScope,
     bool? includeBackground,
     bool? includeTemplates,
     Color? backgroundColor,
@@ -90,6 +113,7 @@ class ExportOptions {
     return ExportOptions(
       format: format ?? this.format,
       scale: scale ?? this.scale,
+      layerScope: layerScope ?? this.layerScope,
       includeBackground: includeBackground ?? this.includeBackground,
       includeTemplates: includeTemplates ?? this.includeTemplates,
       backgroundColor: backgroundColor ?? this.backgroundColor,
@@ -105,6 +129,7 @@ class ExportOptions {
     return other is ExportOptions &&
         other.format == format &&
         other.scale == scale &&
+        other.layerScope == layerScope &&
         other.includeBackground == includeBackground &&
         other.includeTemplates == includeTemplates &&
         other.backgroundColor == backgroundColor &&
@@ -115,6 +140,7 @@ class ExportOptions {
   int get hashCode => Object.hash(
     format,
     scale,
+    layerScope,
     includeBackground,
     includeTemplates,
     backgroundColor,

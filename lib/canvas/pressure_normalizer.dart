@@ -134,6 +134,11 @@ class PressureNormalizer {
         final double factor = 0.90 + (0.25 * clampedPressure);
         return baseWidth * factor;
 
+      case BrushType.airbrush:
+        // Airbrush responds smoothly to pressure with a generous soft cone.
+        final double factor = 0.75 + (0.85 * clampedPressure);
+        return baseWidth * factor;
+
       case BrushType.eraser:
         final double factor =
             minWidthFactor +

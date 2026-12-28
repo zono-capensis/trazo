@@ -176,6 +176,33 @@ class StrokeRenderer {
         canvas.drawPath(unifiedPath, haloPaint);
         canvas.drawPath(unifiedPath, corePaint);
 
+      case BrushType.airbrush:
+        // GPU-friendly feathered airbrush: 4 concentric soft low-opacity passes
+        // on the single unified Bézier Path (zero MaskFilter.blur, zero saveLayer).
+        final double pressureScale =
+            0.38 + (0.62 * metrics.averagePressure.clamp(0.0, 1.0));
+        final double baseAlpha = (clampedOpacity * pressureScale).clamp(
+          0.03,
+          0.90,
+        );
+        const List<(double, double)> sprayPasses = <(double, double)>[
+          (1.95, 0.08),
+          (1.45, 0.12),
+          (1.02, 0.18),
+          (0.60, 0.26),
+        ];
+        for (final (double widthMul, double alphaMul) in sprayPasses) {
+          final Paint sprayPaint = _createStrokePaint(
+            color: color,
+            width: math.max(1.0, metrics.width * widthMul),
+            alpha: (baseAlpha * alphaMul).clamp(0.01, 0.65),
+            isEraser: false,
+            clipToAlpha: clipToAlpha,
+            eraserFallbackColor: null,
+          );
+          canvas.drawPath(unifiedPath, sprayPaint);
+        }
+
       case BrushType.eraser:
         final Paint paint = _createStrokePaint(
           color: color,
@@ -233,6 +260,28 @@ class StrokeRenderer {
         0.04,
         0.92,
       );
+    }
+
+    if (brushType == BrushType.airbrush) {
+      final double pressureScale = 0.38 + (0.62 * point.pressure.clamp(0.0, 1.0));
+      final double baseAlpha = (opacity * pressureScale).clamp(0.03, 0.90);
+      const List<(double, double)> dotPasses = <(double, double)>[
+        (1.85, 0.09),
+        (1.25, 0.16),
+        (0.70, 0.28),
+      ];
+      for (final (double radiusMul, double alphaMul) in dotPasses) {
+        final Paint dotPaint = _createStrokePaint(
+          color: color,
+          width: width,
+          alpha: (baseAlpha * alphaMul).clamp(0.01, 0.65),
+          isEraser: false,
+          clipToAlpha: clipToAlpha,
+          eraserFallbackColor: null,
+        )..style = PaintingStyle.fill;
+        canvas.drawCircle(point.offset, width * 0.5 * radiusMul, dotPaint);
+      }
+      return;
     }
 
     final Paint paint = _createStrokePaint(

@@ -43,6 +43,7 @@ class FloatingToolbar extends StatelessWidget {
     this.onToggleSyncPanel,
     this.onOpenProjectsGallery,
     this.onOpenExportDialog,
+    this.onOpenTimelapse,
     this.onToggleZenMode,
     this.onDragStart,
     this.onDragUpdate,
@@ -150,6 +151,9 @@ class FloatingToolbar extends StatelessWidget {
   /// Called when the export button is tapped.
   final VoidCallback? onOpenExportDialog;
 
+  /// Called when the "Ver Timelapse" button is tapped.
+  final VoidCallback? onOpenTimelapse;
+
   /// Called when the Zen / distraction-free toggle button is tapped.
   final VoidCallback? onToggleZenMode;
 
@@ -241,6 +245,17 @@ class FloatingToolbar extends StatelessWidget {
             !isEyedropperActive &&
             selectedBrush == BrushType.marker,
         onTap: () => onBrushSelected(BrushType.marker),
+      ),
+      _BrushButton(
+        buttonKey: const Key('brush_airbrush'),
+        icon: Icons.blur_on,
+        tooltip: BrushType.airbrush.label,
+        isSelected:
+            !isFillToolActive &&
+            !isLassoToolActive &&
+            !isEyedropperActive &&
+            selectedBrush == BrushType.airbrush,
+        onTap: () => onBrushSelected(BrushType.airbrush),
       ),
       _BrushButton(
         buttonKey: const Key('brush_eraser'),
@@ -442,6 +457,15 @@ class FloatingToolbar extends StatelessWidget {
           onTap: onOpenExportDialog!,
         ),
 
+      if (onOpenTimelapse != null)
+        _BrushButton(
+          buttonKey: const Key('timelapse_button'),
+          icon: Icons.movie_creation_outlined,
+          tooltip: 'Ver Timelapse',
+          isSelected: false,
+          onTap: onOpenTimelapse!,
+        ),
+
       if (onToggleSyncPanel != null) ...<Widget>[
         _ToolbarDivider(axis: axis),
         _SyncStatusChip(
@@ -522,8 +546,8 @@ class _BrushButton extends StatelessWidget {
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
-          width: 28,
-          height: 28,
+          width: 26,
+          height: 26,
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
@@ -533,7 +557,7 @@ class _BrushButton extends StatelessWidget {
           ),
           child: Icon(
             icon,
-            size: 18,
+            size: 16,
             color: isSelected
                 ? colors.onPrimaryContainer
                 : colors.onSurfaceVariant,
@@ -569,11 +593,11 @@ class _ToolbarActionButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(17),
         onTap: enabled ? onTap : null,
         child: SizedBox(
-          width: 28,
-          height: 28,
+          width: 26,
+          height: 26,
           child: Icon(
             icon,
-            size: 18,
+            size: 16,
             color: enabled
                 ? colors.onSurface
                 : colors.onSurfaceVariant.withValues(alpha: 0.35),

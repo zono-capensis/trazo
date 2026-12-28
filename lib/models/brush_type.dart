@@ -1,7 +1,7 @@
 /// Supported drawing tools and brush styles in Trazo.
 ///
 /// Serialized as lowercase enum names (`"pen"`, `"pencil"`, `"marker"`,
-/// `"eraser"`) for compact, readable JSON synchronization.
+/// `"airbrush"`, `"eraser"`) for compact, readable JSON synchronization.
 enum BrushType {
   /// Clean, crisp ink pen with smooth pressure-sensitive width.
   pen,
@@ -11,6 +11,9 @@ enum BrushType {
 
   /// Semi-transparent highlighter/marker with uniform alpha layering.
   marker,
+
+  /// Soft feathered airbrush with low accumulative opacity for smooth shading.
+  airbrush,
 
   /// True eraser removing ink along the stroke path.
   eraser;
@@ -36,6 +39,7 @@ enum BrushType {
       BrushType.pen => 'Pluma',
       BrushType.pencil => 'Lápiz',
       BrushType.marker => 'Marcador',
+      BrushType.airbrush => 'Aerógrafo',
       BrushType.eraser => 'Borrador',
     };
   }

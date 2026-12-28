@@ -15,7 +15,7 @@ void main() {
 
     test('throws FormatException on unknown brush value', () {
       expect(
-        () => BrushType.fromJson('airbrush'),
+        () => BrushType.fromJson('watercolor_unknown'),
         throwsFormatException,
       );
     });

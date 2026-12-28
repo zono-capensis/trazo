@@ -1,4 +1,6 @@
+import 'dart:convert' show utf8;
 import 'dart:io' show Directory, File;
+import 'dart:math' as math;
 import 'dart:typed_data' show ByteData, Uint8List;
 import 'dart:ui' as ui;
 
@@ -13,11 +15,13 @@ import '../canvas/fill_image_cache.dart';
 import '../canvas/reference_image_cache.dart';
 import '../canvas/stroke_painter.dart';
 import '../canvas/template_renderer.dart';
+import '../models/brush_type.dart';
 import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
 import '../models/layer_blend_mode.dart';
 import '../models/stroke.dart';
+import '../models/stroke_point.dart';
 import 'export_options.dart';
 
 /// Result of an offscreen canvas render containing encoded image bytes and
@@ -134,7 +138,75 @@ class CanvasExporter {
     return '${base}_${options.scale.label}_$stamp.${options.format.extension}';
   }
 
-  /// Renders the canvas offscreen to encoded PNG or JPG bytes.
+  /// Generates a clean, self-contained SVG 1.1 vector document grouping each
+  /// exported layer inside a `<g>` element and encoding every visible stroke as
+  /// a smooth quadratic Bézier `<path>` (or `<circle>` for single-dot strokes).
+  String renderToSvg({
+    required List<DrawingLayer> layers,
+    required List<Stroke> strokes,
+    required ui.Size logicalSize,
+    required ExportOptions options,
+    String? activeLayerId,
+  }) {
+    final double safeWidth = logicalSize.width > 0 ? logicalSize.width : 1280.0;
+    final double safeHeight = logicalSize.height > 0 ? logicalSize.height : 800.0;
+    final List<DrawingLayer> targetLayers = _selectLayersForExport(
+      layers: layers,
+      options: options,
+      activeLayerId: activeLayerId,
+    );
+
+    final Map<String, List<Stroke>> strokesByLayer = <String, List<Stroke>>{};
+    for (final Stroke stroke in strokes) {
+      strokesByLayer
+          .putIfAbsent(stroke.layerId, () => <Stroke>[])
+          .add(stroke);
+    }
+
+    final StringBuffer svg = StringBuffer()
+      ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
+      ..writeln(
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        'width="${_fmt(safeWidth)}" height="${_fmt(safeHeight)}" '
+        'viewBox="0 0 ${_fmt(safeWidth)} ${_fmt(safeHeight)}">',
+      );
+
+    if (options.effectiveIncludeBackground) {
+      svg.writeln(
+        '  <rect width="100%" height="100%" '
+        'fill="${_hexColor(options.backgroundColor)}" />',
+      );
+    }
+
+    for (final DrawingLayer layer in targetLayers) {
+      if (layer.isTemplateLayer) {
+        continue;
+      }
+      final List<Stroke> layerStrokes =
+          strokesByLayer[layer.id] ?? const <Stroke>[];
+      final String opacityAttr = layer.opacity < 0.999
+          ? ' opacity="${_fmt(layer.opacity)}"'
+          : '';
+      svg.writeln(
+        '  <g id="${_escapeXml(layer.id)}" '
+        'data-name="${_escapeXml(layer.name)}"$opacityAttr>',
+      );
+
+      for (final Stroke stroke in layerStrokes) {
+        if (stroke.isEraser || stroke.points.isEmpty) {
+          continue;
+        }
+        _writeStrokeSvg(svg, stroke);
+      }
+
+      svg.writeln('  </g>');
+    }
+
+    svg.writeln('</svg>');
+    return svg.toString();
+  }
+
+  /// Renders the canvas offscreen to encoded PNG, JPG, or vector SVG bytes.
   Future<ExportResult> renderToBytes({
     required List<DrawingLayer> layers,
     required List<Stroke> strokes,
@@ -142,11 +214,33 @@ class CanvasExporter {
     required ui.Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
+    String? activeLayerId,
     ReferenceImageCache? referenceImageCache,
     FillImageCache? fillImageCache,
   }) async {
     final double safeWidth = logicalSize.width > 0 ? logicalSize.width : 1280.0;
     final double safeHeight = logicalSize.height > 0 ? logicalSize.height : 800.0;
+
+    if (options.format == ExportFormat.svg) {
+      final String svgString = renderToSvg(
+        layers: layers,
+        strokes: strokes,
+        logicalSize: ui.Size(safeWidth, safeHeight),
+        options: options,
+        activeLayerId: activeLayerId,
+      );
+      return ExportResult(
+        bytes: Uint8List.fromList(utf8.encode(svgString)),
+        pixelWidth: safeWidth.round(),
+        pixelHeight: safeHeight.round(),
+        format: ExportFormat.svg,
+        suggestedFileName: buildFileName(
+          documentTitle: documentTitle,
+          options: options,
+        ),
+      );
+    }
+
     final ui.Size clampedLogical = ui.Size(safeWidth, safeHeight);
     final double scaleFactor = options.scale.factor;
     final int pixelWidth = (safeWidth * scaleFactor).round().clamp(1, 8192);
@@ -185,9 +279,12 @@ class CanvasExporter {
           .add(fill);
     }
 
-    // Sort layers strictly bottom-to-top by `order`.
-    final List<DrawingLayer> orderedLayers = List<DrawingLayer>.from(layers)
-      ..sort((DrawingLayer a, DrawingLayer b) => a.order.compareTo(b.order));
+    // Select & sort layers strictly bottom-to-top by `order`.
+    final List<DrawingLayer> orderedLayers = _selectLayersForExport(
+      layers: layers,
+      options: options,
+      activeLayerId: activeLayerId,
+    );
 
     for (final DrawingLayer layer in orderedLayers) {
       if (!layer.isVisible || layer.opacity <= 0.0) {
@@ -324,6 +421,7 @@ class CanvasExporter {
     required ui.Size logicalSize,
     required ExportOptions options,
     String documentTitle = 'trazo',
+    String? activeLayerId,
     ReferenceImageCache? referenceImageCache,
     FillImageCache? fillImageCache,
   }) async {
@@ -334,6 +432,7 @@ class CanvasExporter {
       logicalSize: logicalSize,
       options: options,
       documentTitle: documentTitle,
+      activeLayerId: activeLayerId,
       referenceImageCache: referenceImageCache,
       fillImageCache: fillImageCache,
     );
@@ -378,5 +477,115 @@ class CanvasExporter {
     return Uint8List.fromList(
       img.encodeJpg(decoded, quality: options.jpgQuality),
     );
+  }
+
+  List<DrawingLayer> _selectLayersForExport({
+    required List<DrawingLayer> layers,
+    required ExportOptions options,
+    String? activeLayerId,
+  }) {
+    final List<DrawingLayer> sorted = List<DrawingLayer>.from(layers)
+      ..sort((DrawingLayer a, DrawingLayer b) => a.order.compareTo(b.order));
+    if (options.layerScope == ExportLayerScope.activeLayerOnly &&
+        activeLayerId != null) {
+      return sorted
+          .where((DrawingLayer l) => l.id == activeLayerId && l.opacity > 0.0)
+          .toList(growable: false);
+    }
+    return sorted
+        .where((DrawingLayer l) => l.isVisible && l.opacity > 0.0)
+        .toList(growable: false);
+  }
+
+  void _writeStrokeSvg(StringBuffer svg, Stroke stroke) {
+    final List<StrokePoint> pts = stroke.points;
+    final String colorHex = _hexColor(stroke.color);
+    final double avgPressure =
+        pts.fold<double>(0.0, (double s, StrokePoint p) => s + p.pressure) /
+        pts.length;
+    final double width = strokeRenderer.pressureNormalizer.resolveStrokeWidth(
+      baseWidth: stroke.baseWidth,
+      pressure: avgPressure,
+      brushType: stroke.brushType,
+    );
+    double effectiveOpacity = stroke.opacity.clamp(0.0, 1.0);
+    if (stroke.brushType == BrushType.marker) {
+      effectiveOpacity = (effectiveOpacity * 0.65).clamp(0.05, 0.80);
+    } else if (stroke.brushType == BrushType.pencil) {
+      effectiveOpacity = (effectiveOpacity * 0.78).clamp(0.04, 0.92);
+    }
+
+    if (pts.length == 1) {
+      final StrokePoint p = pts.first;
+      svg.writeln(
+        '    <circle cx="${_fmt(p.x)}" cy="${_fmt(p.y)}" '
+        'r="${_fmt(math.max(0.5, width * 0.5))}" '
+        'fill="$colorHex" fill-opacity="${_fmt(effectiveOpacity)}" />',
+      );
+      return;
+    }
+
+    final String d = _buildSvgPathData(pts);
+    if (stroke.brushType == BrushType.airbrush) {
+      const List<(double, double)> passes = <(double, double)>[
+        (1.85, 0.10),
+        (1.25, 0.16),
+        (0.70, 0.28),
+      ];
+      for (final (double wMul, double aMul) in passes) {
+        svg.writeln(
+          '    <path d="$d" fill="none" stroke="$colorHex" '
+          'stroke-width="${_fmt(math.max(1.0, width * wMul))}" '
+          'stroke-opacity="${_fmt((effectiveOpacity * aMul).clamp(0.01, 0.65))}" '
+          'stroke-linecap="round" stroke-linejoin="round" />',
+        );
+      }
+      return;
+    }
+
+    svg.writeln(
+      '    <path d="$d" fill="none" stroke="$colorHex" '
+      'stroke-width="${_fmt(width)}" '
+      'stroke-opacity="${_fmt(effectiveOpacity)}" '
+      'stroke-linecap="round" stroke-linejoin="round" />',
+    );
+  }
+
+  static String _buildSvgPathData(List<StrokePoint> pts) {
+    final StringBuffer d = StringBuffer()
+      ..write('M ${_fmt(pts[0].x)} ${_fmt(pts[0].y)}');
+    if (pts.length == 2) {
+      d.write(' L ${_fmt(pts[1].x)} ${_fmt(pts[1].y)}');
+      return d.toString();
+    }
+    final double firstMidX = (pts[0].x + pts[1].x) * 0.5;
+    final double firstMidY = (pts[0].y + pts[1].y) * 0.5;
+    d.write(' L ${_fmt(firstMidX)} ${_fmt(firstMidY)}');
+    for (int i = 1; i < pts.length - 1; i++) {
+      final double midX = (pts[i].x + pts[i + 1].x) * 0.5;
+      final double midY = (pts[i].y + pts[i + 1].y) * 0.5;
+      d.write(
+        ' Q ${_fmt(pts[i].x)} ${_fmt(pts[i].y)} ${_fmt(midX)} ${_fmt(midY)}',
+      );
+    }
+    final StrokePoint last = pts.last;
+    d.write(' L ${_fmt(last.x)} ${_fmt(last.y)}');
+    return d.toString();
+  }
+
+  static String _fmt(double v) => v.toStringAsFixed(2);
+
+  static String _hexColor(ui.Color color) {
+    final int rgb = color.toARGB32() & 0x00FFFFFF;
+    return '#${rgb.toRadixString(16).toUpperCase().padLeft(6, '0')}';
+  }
+
+  static String _escapeXml(String input) {
+    return input
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
   }
 }

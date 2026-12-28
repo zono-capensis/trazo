@@ -11,10 +11,14 @@ class ExportDialog extends StatefulWidget {
     required this.logicalSize,
     required this.onSave,
     required this.onShare,
+    this.activeLayerName,
   });
 
   /// Logical viewport dimensions used to preview exported pixel resolution.
   final Size logicalSize;
+
+  /// Optional name of the active layer displayed on the layer-scope selector.
+  final String? activeLayerName;
 
   /// Saves the rendered image to device storage and returns a status message.
   final Future<String> Function(ExportOptions options) onSave;
@@ -135,7 +139,7 @@ class _ExportDialogState extends State<ExportDialog> {
               ),
               const SizedBox(height: 12),
 
-              // Format selector (PNG / JPG)
+              // Format selector (PNG / JPG / SVG)
               Text(
                 'Formato',
                 style: TextStyle(
@@ -170,62 +174,123 @@ class _ExportDialogState extends State<ExportDialog> {
                       }),
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _ChoicePill(
+                      pillKey: const Key('export_format_svg'),
+                      label: 'SVG',
+                      subtitle: 'Vectorial',
+                      selected: _options.format == ExportFormat.svg,
+                      onTap: () => setState(() {
+                        _options = _options.copyWith(format: ExportFormat.svg);
+                      }),
+                    ),
+                  ),
                 ],
               ),
 
               const SizedBox(height: 14),
 
-              // Resolution selector (1x / 2x)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: <Widget>[
-                  Text(
-                    'Resolución',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
-                  Text(
-                    '$outWidth × $outHeight px',
-                    key: const Key('export_resolution_label'),
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: colors.primary,
-                    ),
-                  ),
-                ],
+              // Layer scope selector (All visible vs Active layer only)
+              Text(
+                'Capas a exportar',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: 6),
               Row(
                 children: <Widget>[
                   Expanded(
                     child: _ChoicePill(
-                      pillKey: const Key('export_scale_1x'),
-                      label: '1x',
-                      subtitle: 'Estándar',
-                      selected: _options.scale == ExportScale.x1,
+                      pillKey: const Key('export_scope_all'),
+                      label: 'Todas',
+                      subtitle: 'Capas visibles',
+                      selected:
+                          _options.layerScope == ExportLayerScope.allVisible,
                       onTap: () => setState(() {
-                        _options = _options.copyWith(scale: ExportScale.x1);
+                        _options = _options.copyWith(
+                          layerScope: ExportLayerScope.allVisible,
+                        );
                       }),
                     ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: _ChoicePill(
-                      pillKey: const Key('export_scale_2x'),
-                      label: '2x',
-                      subtitle: 'Alta nitidez',
-                      selected: _options.scale == ExportScale.x2,
+                      pillKey: const Key('export_scope_active'),
+                      label: 'Capa activa',
+                      subtitle: widget.activeLayerName ?? 'Solo seleccionada',
+                      selected:
+                          _options.layerScope ==
+                          ExportLayerScope.activeLayerOnly,
                       onTap: () => setState(() {
-                        _options = _options.copyWith(scale: ExportScale.x2);
+                        _options = _options.copyWith(
+                          layerScope: ExportLayerScope.activeLayerOnly,
+                        );
                       }),
                     ),
                   ),
                 ],
               ),
+
+              if (!_options.format.isVector) ...<Widget>[
+                const SizedBox(height: 14),
+
+                // Resolution selector (1x / 2x)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    Text(
+                      'Resolución',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      '$outWidth × $outHeight px',
+                      key: const Key('export_resolution_label'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: colors.primary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: _ChoicePill(
+                        pillKey: const Key('export_scale_1x'),
+                        label: '1x',
+                        subtitle: 'Estándar',
+                        selected: _options.scale == ExportScale.x1,
+                        onTap: () => setState(() {
+                          _options = _options.copyWith(scale: ExportScale.x1);
+                        }),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _ChoicePill(
+                        pillKey: const Key('export_scale_2x'),
+                        label: '2x',
+                        subtitle: 'Alta nitidez',
+                        selected: _options.scale == ExportScale.x2,
+                        onTap: () => setState(() {
+                          _options = _options.copyWith(scale: ExportScale.x2);
+                        }),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
 
               const SizedBox(height: 12),
               Divider(

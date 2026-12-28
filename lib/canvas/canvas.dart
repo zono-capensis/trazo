@@ -12,4 +12,5 @@ export 'stroke_painter.dart';
 export 'stroke_stabilizer.dart';
 export 'symmetry_engine.dart';
 export 'template_renderer.dart';
+export 'timelapse_timeline.dart';
 export 'viewport_math.dart';
