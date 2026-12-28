@@ -1,8 +1,135 @@
 import 'dart:isolate' show Isolate;
 import 'dart:math' as math;
 import 'dart:typed_data' show Int32List, Uint8List;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:flutter/foundation.dart' show immutable;
+import 'package:flutter/widgets.dart' show Matrix4;
+
+import 'viewport_math.dart';
+
+/// Pure, viewport-independent coordinate mapping result converting a screen
+/// pointer position through the full inverted viewport matrix into pure
+/// unrotated canvas space and raster seed pixel coordinates.
+@immutable
+class FloodFillSeedMapping {
+  /// Creates a [FloodFillSeedMapping].
+  const FloodFillSeedMapping({
+    required this.canvasPoint,
+    required this.seedX,
+    required this.seedY,
+    required this.canvasBounds,
+    required this.rasterScale,
+    required this.rasterWidth,
+    required this.rasterHeight,
+  });
+
+  /// Tap location transformed into pure canvas (scene) coordinates.
+  final Offset canvasPoint;
+
+  /// Horizontal seed pixel coordinate inside the identity-space raster image.
+  final int seedX;
+
+  /// Vertical seed pixel coordinate inside the identity-space raster image.
+  final int seedY;
+
+  /// Pure canvas-space bounding rectangle covered by the reference raster.
+  final Rect canvasBounds;
+
+  /// Raster pixels per logical canvas pixel (`<= 1.0` when downscaled).
+  final double rasterScale;
+
+  /// Width in pixels of the identity-space reference raster image.
+  final int rasterWidth;
+
+  /// Height in pixels of the identity-space reference raster image.
+  final int rasterHeight;
+
+  /// Logical canvas pixels per raster pixel (`1.0 / rasterScale`).
+  double get pixelToCanvasScale => 1.0 / rasterScale;
+
+  /// Origin of the raster buffer in pure canvas coordinates.
+  Offset get canvasOrigin => canvasBounds.topLeft;
+
+  /// Maps a cropped [FloodFillOutput] rectangle back into pure unrotated
+  /// canvas coordinates so the fill stays locked to strokes/images under any
+  /// subsequent pan, zoom, or rotation.
+  Rect mapOutputToCanvasRect(FloodFillOutput output) {
+    final double scale = pixelToCanvasScale;
+    return Rect.fromLTWH(
+      canvasBounds.left + (output.boundsX * scale),
+      canvasBounds.top + (output.boundsY * scale),
+      output.boundsWidth * scale,
+      output.boundsHeight * scale,
+    );
+  }
+}
+
+/// Pure geometry helper computing screen -> canvas -> raster seed coordinates
+/// using the full inverted viewport transform (translation + scale + rotation).
+class FloodFillCoordinateMapper {
+  const FloodFillCoordinateMapper._();
+
+  /// Maximum working raster dimension for fast off-thread scanline flood fill.
+  static const double defaultMaxRasterDimension = 1280.0;
+
+  /// Transforms [screenPoint] through the full inverse of [viewportMatrix] into
+  /// pure canvas space and resolves the corresponding raster pixel coordinates
+  /// inside [canvasBounds].
+  ///
+  /// Returns `null` if [canvasBounds] is empty or the mapped seed falls outside
+  /// the raster image bounds.
+  static FloodFillSeedMapping? mapScreenPointToSeed({
+    required Offset screenPoint,
+    required Matrix4 viewportMatrix,
+    required Rect canvasBounds,
+    double maxRasterDimension = defaultMaxRasterDimension,
+  }) {
+    if (canvasBounds.isEmpty ||
+        !canvasBounds.width.isFinite ||
+        !canvasBounds.height.isFinite) {
+      return null;
+    }
+
+    final Offset canvasPoint = ViewportMath.screenToCanvas(
+      screenPoint,
+      viewportMatrix,
+    );
+
+    final double maxDim = math.max(canvasBounds.width, canvasBounds.height);
+    final double rasterScale = maxDim > maxRasterDimension
+        ? (maxRasterDimension / maxDim)
+        : 1.0;
+
+    final int rasterWidth = math.max(1, (canvasBounds.width * rasterScale).round());
+    final int rasterHeight = math.max(
+      1,
+      (canvasBounds.height * rasterScale).round(),
+    );
+
+    final int seedX = ((canvasPoint.dx - canvasBounds.left) * rasterScale)
+        .round();
+    final int seedY = ((canvasPoint.dy - canvasBounds.top) * rasterScale)
+        .round();
+
+    if (seedX < 0 ||
+        seedX >= rasterWidth ||
+        seedY < 0 ||
+        seedY >= rasterHeight) {
+      return null;
+    }
+
+    return FloodFillSeedMapping(
+      canvasPoint: canvasPoint,
+      seedX: seedX,
+      seedY: seedY,
+      canvasBounds: canvasBounds,
+      rasterScale: rasterScale,
+      rasterWidth: rasterWidth,
+      rasterHeight: rasterHeight,
+    );
+  }
+}
 
 /// Isolate-safe input payload for [scanlineFloodFill].
 @immutable

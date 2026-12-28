@@ -1,12 +1,23 @@
 import 'dart:math' as math;
 import 'dart:ui' show Offset;
 
-import 'package:flutter/widgets.dart' show Matrix4;
+import 'package:flutter/widgets.dart' show Matrix4, MatrixUtils;
 
 /// Utility helpers for 2D similarity viewport transforms (pan + uniform scale +
 /// free 360° rotation) used by `DrawingCanvas` and viewport HUD badges.
 class ViewportMath {
   const ViewportMath._();
+
+  /// Converts a viewport/screen-space [screenPoint] into pure unrotated,
+  /// unzoomed canvas (scene) coordinates using the full inverted 4×4 viewport
+  /// matrix (undoing translation, scale, and rotation).
+  static Offset screenToCanvas(Offset screenPoint, Matrix4 viewportMatrix) {
+    final Matrix4? inverse = Matrix4.tryInvert(viewportMatrix);
+    if (inverse == null) {
+      return screenPoint;
+    }
+    return MatrixUtils.transformPoint(inverse, screenPoint);
+  }
 
   /// Extracts uniform scale from a 2D similarity [Matrix4] safely even when
   /// rotated.

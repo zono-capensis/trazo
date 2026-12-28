@@ -20,8 +20,10 @@ import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter/widgets.dart';
 
 import '../models/brush_type.dart';
+import '../models/canvas_template.dart';
 import '../models/drawing_layer.dart';
 import '../models/fill_operation.dart';
+import '../models/layer_blend_mode.dart';
 import '../models/stroke.dart';
 import '../models/stroke_point.dart';
 import '../models/stroke_transform.dart';
@@ -38,6 +40,7 @@ import 'reference_image_cache.dart';
 import 'stroke_painter.dart';
 import 'stroke_stabilizer.dart';
 import 'symmetry_engine.dart';
+import 'template_renderer.dart';
 import 'viewport_math.dart';
 
 /// Full-featured local drawing canvas optimized for Android tablets with
@@ -673,6 +676,203 @@ class _DrawingCanvasState extends State<DrawingCanvas>
     }
   }
 
+  Rect _computeFloodFillCanvasBounds(Size logicalSize) {
+    Rect bounds = Offset.zero & logicalSize;
+    for (final Stroke stroke in _controller.strokes) {
+      final Rect? strokeRect = LassoGeometry.computeStrokeBounds(stroke);
+      if (strokeRect != null) {
+        bounds = bounds.expandToInclude(strokeRect.inflate(8.0));
+      }
+    }
+    for (final FillOperation fill in _controller.fills) {
+      final CachedFillLayer? cached = _fillCache.get(fill.id);
+      if (cached != null) {
+        bounds = bounds.expandToInclude(cached.sceneRect);
+      }
+    }
+    final double maxMarginX = logicalSize.width;
+    final double maxMarginY = logicalSize.height;
+    return Rect.fromLTRB(
+      bounds.left.clamp(-maxMarginX, 0.0),
+      bounds.top.clamp(-maxMarginY, 0.0),
+      bounds.right.clamp(logicalSize.width, logicalSize.width + maxMarginX),
+      bounds.bottom.clamp(logicalSize.height, logicalSize.height + maxMarginY),
+    );
+  }
+
+  /// Renders all currently visible layers (reference images, templates,
+  /// existing fills, and committed strokes) offscreen in **pure canvas space**
+  /// using the identity matrix (zero viewport rotation, zoom, or pan).
+  ui.Picture _recordIdentityCanvasPicture({
+    required Size logicalSize,
+    required FloodFillSeedMapping mapping,
+  }) {
+    final ui.PictureRecorder recorder = ui.PictureRecorder();
+    final ui.Rect rasterBounds = ui.Rect.fromLTWH(
+      0,
+      0,
+      mapping.rasterWidth.toDouble(),
+      mapping.rasterHeight.toDouble(),
+    );
+    final ui.Canvas canvas = ui.Canvas(recorder, rasterBounds);
+
+    // Map pure canvas coordinates (canvasBounds.left..right, top..bottom) into
+    // raster pixels (0..rasterWidth, 0..rasterHeight) with ZERO rotation.
+    canvas.scale(mapping.rasterScale, mapping.rasterScale);
+    canvas.translate(-mapping.canvasBounds.left, -mapping.canvasBounds.top);
+
+    canvas.drawRect(
+      mapping.canvasBounds,
+      ui.Paint()..color = widget.backgroundColor,
+    );
+
+    final LayerManager? manager = widget.layerManager;
+    final List<Stroke> allStrokes = _controller.strokes;
+    final List<FillOperation> allFills = _controller.fills;
+
+    if (manager == null) {
+      final bool hasEraser = allStrokes.any((Stroke s) => s.isEraser);
+      if (hasEraser) {
+        canvas.saveLayer(mapping.canvasBounds, ui.Paint());
+      }
+      for (final Stroke stroke in allStrokes) {
+        _strokeRenderer.paintStroke(canvas, stroke);
+      }
+      if (hasEraser) {
+        canvas.restore();
+      }
+      return recorder.endRecording();
+    }
+
+    final Map<String, List<Stroke>> strokesByLayer = <String, List<Stroke>>{};
+    for (final Stroke stroke in allStrokes) {
+      strokesByLayer
+          .putIfAbsent(stroke.layerId, () => <Stroke>[])
+          .add(stroke);
+    }
+
+    final Map<String, List<FillOperation>> fillsByLayer =
+        <String, List<FillOperation>>{};
+    for (final FillOperation fill in allFills) {
+      fillsByLayer
+          .putIfAbsent(fill.layerId, () => <FillOperation>[])
+          .add(fill);
+    }
+
+    const TemplateRenderer templateRenderer = TemplateRenderer();
+    for (final DrawingLayer layer in manager.layers) {
+      if (!layer.isVisible || layer.opacity <= 0.0) {
+        continue;
+      }
+
+      if (layer.isTemplateLayer) {
+        final CanvasTemplate? template = layer.template;
+        if (template == null || template.type == CanvasTemplateType.blank) {
+          continue;
+        }
+        final ui.Image? refImage =
+            (template.isReferenceImage && template.imagePath != null)
+            ? widget.referenceImageCache?.getImage(template.imagePath!)
+            : null;
+        if (template.isReferenceImage && refImage == null) {
+          continue;
+        }
+
+        final bool needsBlend = layer.blendMode != LayerBlendMode.normal;
+        if (needsBlend) {
+          canvas.saveLayer(
+            mapping.canvasBounds,
+            ui.Paint()
+              ..blendMode = layer.blendMode.flutterBlendMode
+              ..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
+          );
+        }
+        templateRenderer.paintTemplate(
+          canvas: canvas,
+          visibleSceneRect: mapping.canvasBounds,
+          viewportSize: logicalSize,
+          template: template,
+          viewportScale: 1.0,
+          opacity: needsBlend ? 1.0 : layer.opacity,
+          referenceImage: refImage,
+        );
+        if (needsBlend) {
+          canvas.restore();
+        }
+        continue;
+      }
+
+      final List<Stroke> layerStrokes =
+          strokesByLayer[layer.id] ?? const <Stroke>[];
+      final List<FillOperation> layerFills =
+          fillsByLayer[layer.id] ?? const <FillOperation>[];
+      if (layerStrokes.isEmpty && layerFills.isEmpty) {
+        continue;
+      }
+
+      final bool hasEraser = layerStrokes.any((Stroke s) => s.isEraser);
+      final bool hasAlphaLock = layerStrokes.any((Stroke s) => s.clipToAlpha);
+      final bool hasBlend = layer.blendMode != LayerBlendMode.normal;
+      final bool needsSaveLayer = hasEraser || hasAlphaLock || hasBlend;
+
+      if (needsSaveLayer) {
+        canvas.saveLayer(
+          mapping.canvasBounds,
+          ui.Paint()
+            ..blendMode = layer.blendMode.flutterBlendMode
+            ..color = ui.Color.fromRGBO(0, 0, 0, layer.opacity),
+        );
+      }
+
+      final double bakedOpacity = needsSaveLayer ? 1.0 : layer.opacity;
+      int si = 0;
+      int fi = 0;
+      while (si < layerStrokes.length || fi < layerFills.length) {
+        final bool takeStroke =
+            fi >= layerFills.length ||
+            (si < layerStrokes.length &&
+                layerStrokes[si].timestamp <= layerFills[fi].timestamp);
+        if (takeStroke) {
+          _strokeRenderer.paintStroke(
+            canvas,
+            layerStrokes[si++],
+            layerOpacity: bakedOpacity,
+          );
+        } else {
+          final FillOperation fill = layerFills[fi++];
+          final CachedFillLayer? cached = _fillCache.get(fill.id);
+          if (cached != null) {
+            final ui.Rect src = ui.Rect.fromLTWH(
+              0,
+              0,
+              cached.image.width.toDouble(),
+              cached.image.height.toDouble(),
+            );
+            canvas.drawImageRect(
+              cached.image,
+              src,
+              cached.sceneRect,
+              ui.Paint()
+                ..color = ui.Color.fromRGBO(
+                  0,
+                  0,
+                  0,
+                  (fill.opacity * bakedOpacity).clamp(0.0, 1.0),
+                )
+                ..filterQuality = ui.FilterQuality.medium,
+            );
+          }
+        }
+      }
+
+      if (needsSaveLayer) {
+        canvas.restore();
+      }
+    }
+
+    return recorder.endRecording();
+  }
+
   Future<void> _performFloodFillAt(PointerDownEvent event) async {
     if (_fillBusy) {
       return;
@@ -688,52 +888,58 @@ class _DrawingCanvasState extends State<DrawingCanvas>
       }
     }
 
-    final RenderRepaintBoundary? boundary =
-        _captureBoundaryKey.currentContext?.findRenderObject()
-            as RenderRepaintBoundary?;
-    if (boundary == null || !boundary.hasSize) {
+    final RenderBox? box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.isEmpty) {
+      return;
+    }
+
+    final Size logicalSize = box.size;
+    final Rect canvasBounds = _computeFloodFillCanvasBounds(logicalSize);
+    final FloodFillSeedMapping? mapping =
+        FloodFillCoordinateMapper.mapScreenPointToSeed(
+          screenPoint: event.localPosition,
+          viewportMatrix: _transformController.value,
+          canvasBounds: canvasBounds,
+        );
+    if (mapping == null) {
       return;
     }
 
     _fillBusy = true;
+    ui.Picture? identityPicture;
     ui.Image? snapshot;
     try {
-      final Size logicalSize = boundary.size;
-      // Cap raster working resolution at 1280px max dimension so scanline flood
-      // fill completes in ~10–25 ms off the UI thread even on 3K tablets.
-      final double maxDim = math.max(logicalSize.width, logicalSize.height);
-      final double captureRatio = maxDim > 1280.0 ? (1280.0 / maxDim) : 1.0;
-
-      snapshot = await boundary.toImage(pixelRatio: captureRatio);
+      // Rasterize the reference strictly in unrotated, unzoomed canvas space
+      // (identity viewport matrix) so fills always align with strokes & images
+      // regardless of current canvas rotation, zoom, or pan.
+      identityPicture = _recordIdentityCanvasPicture(
+        logicalSize: logicalSize,
+        mapping: mapping,
+      );
+      snapshot = await identityPicture.toImage(
+        mapping.rasterWidth,
+        mapping.rasterHeight,
+      );
       final ByteData? byteData = await snapshot.toByteData(
         format: ui.ImageByteFormat.rawRgba,
       );
-      final int imgWidth = snapshot.width;
-      final int imgHeight = snapshot.height;
       snapshot.dispose();
       snapshot = null;
+      identityPicture.dispose();
+      identityPicture = null;
 
       if (byteData == null || !mounted) {
         return;
       }
 
-      final int seedX = (event.localPosition.dx * captureRatio).round().clamp(
-        0,
-        imgWidth - 1,
-      );
-      final int seedY = (event.localPosition.dy * captureRatio).round().clamp(
-        0,
-        imgHeight - 1,
-      );
-
       final Color fillColor = Color(widget.strokeColor.toARGB32() | 0xFF000000);
       final FloodFillOutput? output = await runFloodFillInIsolate(
         FloodFillRequest(
           referenceRgba: Uint8List.fromList(byteData.buffer.asUint8List()),
-          width: imgWidth,
-          height: imgHeight,
-          seedX: seedX,
-          seedY: seedY,
+          width: mapping.rasterWidth,
+          height: mapping.rasterHeight,
+          seedX: mapping.seedX,
+          seedY: mapping.seedY,
           fillArgb: fillColor.toARGB32(),
           tolerance: widget.fillTolerance,
           dilatePixels: 1,
@@ -744,31 +950,23 @@ class _DrawingCanvasState extends State<DrawingCanvas>
         return;
       }
 
-      final Offset sceneSeed = _transformController.toScene(
-        event.localPosition,
-      );
       final FillOperation fillOp = FillOperation(
         id: FillOperation.generateId(),
         layerId: manager?.activeLayerId ?? DrawingLayer.defaultLayerId,
         authorId: widget.authorId,
-        x: sceneSeed.dx,
-        y: sceneSeed.dy,
+        x: mapping.canvasPoint.dx,
+        y: mapping.canvasPoint.dy,
         color: fillColor,
         tolerance: widget.fillTolerance,
         opacity: widget.opacity,
         timestamp: DateTime.now().microsecondsSinceEpoch,
       );
 
-      final Matrix4 matrix = _transformController.value;
-      final double viewScale = ViewportMath.extractScale(matrix);
-      final Offset sceneOrigin = _transformController.toScene(Offset.zero);
-      final double pixelToScene = 1.0 / (captureRatio * viewScale);
-
       await _fillCache.putFromOutput(
         fillId: fillOp.id,
         output: output,
-        pixelToSceneScale: pixelToScene,
-        sceneOrigin: sceneOrigin,
+        pixelToSceneScale: mapping.pixelToCanvasScale,
+        sceneOrigin: mapping.canvasOrigin,
       );
 
       if (!mounted) {
@@ -777,9 +975,10 @@ class _DrawingCanvasState extends State<DrawingCanvas>
       _controller.addFill(fillOp);
       widget.onFillCompleted?.call(fillOp);
     } catch (_) {
-      // Fail gracefully if boundary capture is unavailable.
+      // Fail gracefully if offscreen capture is unavailable.
     } finally {
       snapshot?.dispose();
+      identityPicture?.dispose();
       _fillBusy = false;
     }
   }
