@@ -22,6 +22,8 @@ class LayersPanel extends StatelessWidget {
     super.key,
     required this.layerManager,
     required this.onDeleteLayer,
+    this.localAuthorId = 'local-user',
+    this.onDuplicateLayer,
     this.onLocalLayerChanged,
   });
 
@@ -31,6 +33,14 @@ class LayersPanel extends StatelessWidget {
   /// Callback invoked when the user deletes a layer (so the caller can also
   /// prune strokes belonging to the deleted layer from history).
   final ValueChanged<String> onDeleteLayer;
+
+  /// Local user `authorId` used to evaluate personal layer ownership and
+  /// toggle `Compartida / Solo mía`.
+  final String localAuthorId;
+
+  /// Optional callback invoked when the user taps "Duplicar" to duplicate a
+  /// layer along with its strokes.
+  final ValueChanged<String>? onDuplicateLayer;
 
   /// Optional callback fired after local layer create, update, or reorder.
   final LocalLayerMutationCallback? onLocalLayerChanged;
@@ -51,16 +61,19 @@ class LayersPanel extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 348, maxHeight: 470),
+        constraints: const BoxConstraints(maxWidth: 372, maxHeight: 500),
         child: Padding(
           padding: const EdgeInsets.all(14),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              // Header + Add layer button
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              // Header + Duplicate + Add layer buttons
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
                 children: <Widget>[
                   Text(
                     'Capas (${orderedTopToBottom.length})',
@@ -70,27 +83,52 @@ class LayersPanel extends StatelessWidget {
                       color: colors.onSurface,
                     ),
                   ),
-                  FilledButton.tonalIcon(
-                    key: const Key('add_layer_button'),
-                    onPressed: () {
-                      final DrawingLayer created = layerManager.createLayer();
-                      onLocalLayerChanged?.call(
-                        LayerUpdateAction.create,
-                        layer: created,
-                      );
-                    },
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (onDuplicateLayer != null) ...<Widget>[
+                        OutlinedButton.icon(
+                          key: const Key('duplicate_layer_button'),
+                          onPressed: () => onDuplicateLayer!(activeLayer.id),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 6,
+                            ),
+                          ),
+                          icon: const Icon(Icons.copy_all_outlined, size: 15),
+                          label: const Text(
+                            'Duplicar',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      FilledButton.tonalIcon(
+                        key: const Key('add_layer_button'),
+                        onPressed: () {
+                          final DrawingLayer created = layerManager
+                              .createLayer();
+                          onLocalLayerChanged?.call(
+                            LayerUpdateAction.create,
+                            layer: created,
+                          );
+                        },
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                        ),
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text(
+                          'Nueva',
+                          style: TextStyle(fontSize: 12),
+                        ),
                       ),
-                    ),
-                    icon: const Icon(Icons.add, size: 16),
-                    label: const Text(
-                      'Nueva',
-                      style: TextStyle(fontSize: 12),
-                    ),
+                    ],
                   ),
                 ],
               ),
@@ -121,6 +159,7 @@ class LayersPanel extends StatelessWidget {
                       key: ValueKey<String>(layer.id),
                       index: index,
                       layer: layer,
+                      localAuthorId: localAuthorId,
                       isSelected: isSelected,
                       canMoveUp: canMoveUp,
                       canMoveDown: canMoveDown,
@@ -189,54 +228,85 @@ class LayersPanel extends StatelessWidget {
               ),
               const SizedBox(height: 8),
 
-              // Blend mode selector for selected layer
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              // Personal vs Shared toggle + Blend mode selector for selected layer
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
                 children: <Widget>[
-                  Text(
-                    'Fusión',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
-                  DropdownButtonHideUnderline(
-                    child: DropdownButton<LayerBlendMode>(
-                      key: const Key('layer_blend_mode_dropdown'),
-                      value: activeLayer.blendMode,
-                      isDense: true,
-                      borderRadius: BorderRadius.circular(12),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface,
-                      ),
-                      items: LayerBlendMode.values
-                          .map<DropdownMenuItem<LayerBlendMode>>(
-                            (LayerBlendMode mode) =>
-                                DropdownMenuItem<LayerBlendMode>(
-                                  value: mode,
-                                  child: Text(mode.label),
-                                ),
-                          )
-                          .toList(growable: false),
-                      onChanged: (LayerBlendMode? next) {
-                        if (next == null) {
-                          return;
-                        }
-                        layerManager.setBlendMode(activeLayer.id, next);
-                        final DrawingLayer? updated = layerManager.getById(
+                  if (!activeLayer.isTemplateLayer)
+                    _LayerSharingToggleChip(
+                      layer: activeLayer,
+                      localAuthorId: localAuthorId,
+                      onToggle: () {
+                        final bool changed = layerManager.toggleLayerSharing(
                           activeLayer.id,
+                          requesterAuthorId: localAuthorId,
                         );
-                        if (updated != null) {
-                          onLocalLayerChanged?.call(
-                            LayerUpdateAction.update,
-                            layer: updated,
+                        if (changed) {
+                          final DrawingLayer? updated = layerManager.getById(
+                            activeLayer.id,
                           );
+                          if (updated != null) {
+                            onLocalLayerChanged?.call(
+                              LayerUpdateAction.update,
+                              layer: updated,
+                            );
+                          }
                         }
                       },
                     ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        'Fusión:',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      DropdownButtonHideUnderline(
+                        child: DropdownButton<LayerBlendMode>(
+                          key: const Key('layer_blend_mode_dropdown'),
+                          value: activeLayer.blendMode,
+                          isDense: true,
+                          borderRadius: BorderRadius.circular(12),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: colors.onSurface,
+                          ),
+                          items: LayerBlendMode.values
+                              .map<DropdownMenuItem<LayerBlendMode>>(
+                                (LayerBlendMode mode) =>
+                                    DropdownMenuItem<LayerBlendMode>(
+                                      value: mode,
+                                      child: Text(mode.label),
+                                    ),
+                              )
+                              .toList(growable: false),
+                          onChanged: (LayerBlendMode? next) {
+                            if (next == null) {
+                              return;
+                            }
+                            layerManager.setBlendMode(activeLayer.id, next);
+                            final DrawingLayer? updated = layerManager.getById(
+                              activeLayer.id,
+                            );
+                            if (updated != null) {
+                              onLocalLayerChanged?.call(
+                                LayerUpdateAction.update,
+                                layer: updated,
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -303,6 +373,7 @@ class _LayerRowTile extends StatelessWidget {
     super.key,
     required this.index,
     required this.layer,
+    required this.localAuthorId,
     required this.isSelected,
     required this.canMoveUp,
     required this.canMoveDown,
@@ -318,6 +389,7 @@ class _LayerRowTile extends StatelessWidget {
 
   final int index;
   final DrawingLayer layer;
+  final String localAuthorId;
   final bool isSelected;
   final bool canMoveUp;
   final bool canMoveDown;
@@ -392,22 +464,55 @@ class _LayerRowTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text(
-                        layer.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: isSelected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                          color: dimmed
-                              ? colors.onSurfaceVariant.withValues(alpha: 0.5)
-                              : colors.onSurface,
-                        ),
+                      Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              layer.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: isSelected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: dimmed
+                                    ? colors.onSurfaceVariant.withValues(
+                                        alpha: 0.5,
+                                      )
+                                    : colors.onSurface,
+                              ),
+                            ),
+                          ),
+                          if (!layer.isTemplateLayer) ...<Widget>[
+                            const SizedBox(width: 4),
+                            Tooltip(
+                              message: layer.isPersonal
+                                  ? (layer.ownerId == localAuthorId
+                                        ? 'Capa personal (solo mía)'
+                                        : 'Capa personal de otro usuario')
+                                  : 'Capa compartida',
+                              child: Icon(
+                                layer.isPersonal
+                                    ? Icons.person_outline
+                                    : Icons.group_outlined,
+                                key: Key('layer_scope_badge_${layer.id}'),
+                                size: 13,
+                                color: layer.isPersonal
+                                    ? (layer.ownerId == localAuthorId
+                                          ? colors.primary
+                                          : colors.error)
+                                    : colors.onSurfaceVariant.withValues(
+                                        alpha: 0.75,
+                                      ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                       Text(
                         '${(layer.opacity * 100).round()}%'
+                        '${!layer.isTemplateLayer ? (layer.isPersonal ? (layer.ownerId == localAuthorId ? ' · Solo mía' : ' · Personal') : ' · Compartida') : ''}'
                         '${layer.blendMode != LayerBlendMode.normal ? ' · ${layer.blendMode.label}' : ''}'
                         '${layer.alphaLock ? ' · Alfa' : ''}'
                         '${layer.isTemplateLayer ? ' · Plantilla' : ''}'
@@ -514,6 +619,75 @@ class _MiniIconButton extends StatelessWidget {
           width: 26,
           height: 26,
           child: Icon(icon, size: 15, color: iconColor),
+        ),
+      ),
+    );
+  }
+}
+
+class _LayerSharingToggleChip extends StatelessWidget {
+  const _LayerSharingToggleChip({
+    required this.layer,
+    required this.localAuthorId,
+    required this.onToggle,
+  });
+
+  final DrawingLayer layer;
+  final String localAuthorId;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final bool isPersonal = layer.isPersonal;
+    final bool isOwnedByOther = isPersonal && layer.ownerId != localAuthorId;
+    final String label = isOwnedByOther
+        ? 'Personal (ajena)'
+        : (isPersonal ? 'Solo mía' : 'Compartida');
+
+    return Tooltip(
+      message: isOwnedByOther
+          ? 'Solo el dueño de esta capa puede cambiar su visibilidad de edición'
+          : (isPersonal
+                ? 'Cambiar a capa compartida (ambos pueden dibujar)'
+                : 'Cambiar a capa personal (solo tú puedes dibujar)'),
+      child: Material(
+        color: isPersonal
+            ? (isOwnedByOther
+                  ? colors.errorContainer.withValues(alpha: 0.45)
+                  : colors.primaryContainer.withValues(alpha: 0.7))
+            : colors.surfaceContainerHighest.withValues(alpha: 0.65),
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: Key('layer_share_toggle_${layer.id}'),
+          onTap: isOwnedByOther ? null : onToggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  isPersonal ? Icons.person_outline : Icons.group_outlined,
+                  size: 14,
+                  color: isOwnedByOther
+                      ? colors.error
+                      : (isPersonal ? colors.primary : colors.onSurfaceVariant),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: isOwnedByOther
+                        ? colors.error
+                        : (isPersonal ? colors.primary : colors.onSurface),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

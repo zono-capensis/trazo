@@ -480,6 +480,47 @@ class DrawingHistory extends ChangeNotifier {
     _invalidateAndNotify();
   }
 
+  /// Duplicates all currently visible strokes on [sourceLayerId] onto
+  /// [targetLayerId] with fresh UUIDs (without mutating the originals) and
+  /// records them as a single Undo/Redo-able batch operation for [authorId].
+  ///
+  /// Returns the created [StrokeBatchOperation], or `null` if [sourceLayerId]
+  /// has no visible strokes.
+  StrokeBatchOperation? duplicateStrokesForLayer({
+    required String sourceLayerId,
+    required String targetLayerId,
+    String? authorId,
+  }) {
+    final List<Stroke> sourceStrokes = strokes
+        .where((Stroke s) => s.layerId == sourceLayerId)
+        .toList(growable: false);
+    if (sourceStrokes.isEmpty) {
+      return null;
+    }
+
+    final String effectiveAuthor = authorId ?? defaultAuthorId;
+    final int baseTs = DateTime.now().microsecondsSinceEpoch;
+    final List<Stroke> copiedStrokes = List<Stroke>.generate(
+      sourceStrokes.length,
+      (int i) => sourceStrokes[i].copyWith(
+        id: Stroke.generateId(),
+        layerId: targetLayerId,
+        timestamp: baseTs + i,
+      ),
+      growable: false,
+    );
+
+    final StrokeBatchOperation batch = StrokeBatchOperation(
+      id: StrokeBatchOperation.generateId(),
+      authorId: effectiveAuthor,
+      kind: StrokeBatchKind.duplicate,
+      afterStrokes: copiedStrokes,
+      timestamp: baseTs,
+    );
+    recordStrokeBatch(batch);
+    return batch;
+  }
+
   /// Removes all strokes and fills belonging to [layerId].
   void removeStrokesForLayer(String layerId) {
     final Set<String> removedStrokeIds = <String>{

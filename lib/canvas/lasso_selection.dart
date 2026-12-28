@@ -190,15 +190,22 @@ class LassoGeometry {
 
   /// Returns the 4 transformed bounding-box corners in clockwise order:
   /// `[topLeft, topRight, bottomRight, bottomLeft]`.
+  ///
+  /// Uses the unflipped box frame so corner handles and the top rotation stem
+  /// stay consistently oriented even while the strokes inside are flipped.
   static List<Offset> transformedCorners(
     Rect bounds,
     StrokeTransform transform,
   ) {
+    final StrokeTransform boxFrame = transform.copyWith(
+      flipHorizontal: false,
+      flipVertical: false,
+    );
     return <Offset>[
-      transform.transformPoint(bounds.topLeft),
-      transform.transformPoint(bounds.topRight),
-      transform.transformPoint(bounds.bottomRight),
-      transform.transformPoint(bounds.bottomLeft),
+      boxFrame.transformPoint(bounds.topLeft),
+      boxFrame.transformPoint(bounds.topRight),
+      boxFrame.transformPoint(bounds.bottomRight),
+      boxFrame.transformPoint(bounds.bottomLeft),
     ];
   }
 
@@ -208,7 +215,11 @@ class LassoGeometry {
     StrokeTransform transform, {
     double stemLength = defaultRotateStemLength,
   }) {
-    final Offset topCenter = transform.transformPoint(bounds.topCenter);
+    final StrokeTransform boxFrame = transform.copyWith(
+      flipHorizontal: false,
+      flipVertical: false,
+    );
+    final Offset topCenter = boxFrame.transformPoint(bounds.topCenter);
     // Outward normal pointing "up" in the rotated selection frame is
     // (sin(theta), -cos(theta)).
     final double nx = math.sin(transform.rotation);
@@ -386,6 +397,28 @@ class LassoSelectionController extends ChangeNotifier {
       return;
     }
     _transform = next;
+    notifyListeners();
+  }
+
+  /// Toggles horizontal mirroring of the active selection across its center.
+  void toggleFlipHorizontal() {
+    if (!hasSelection) {
+      return;
+    }
+    _transform = _transform.copyWith(
+      flipHorizontal: !_transform.flipHorizontal,
+    );
+    notifyListeners();
+  }
+
+  /// Toggles vertical mirroring of the active selection across its center.
+  void toggleFlipVertical() {
+    if (!hasSelection) {
+      return;
+    }
+    _transform = _transform.copyWith(
+      flipVertical: !_transform.flipVertical,
+    );
     notifyListeners();
   }
 

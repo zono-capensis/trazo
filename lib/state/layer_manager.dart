@@ -13,7 +13,10 @@ enum LayerDrawBlockReason {
   locked,
 
   /// The active layer is a template/reference layer (`isTemplateLayer == true`).
-  template;
+  template,
+
+  /// The active layer is a personal layer owned by another collaborator.
+  personalLayer;
 
   /// Subtle Spanish feedback message for the user.
   String get message {
@@ -24,6 +27,8 @@ enum LayerDrawBlockReason {
         'Capa bloqueada: desbloquéala para dibujar o borrar.',
       LayerDrawBlockReason.template =>
         'Capa de plantilla: selecciona una capa de dibujo.',
+      LayerDrawBlockReason.personalLayer =>
+        'Capa personal de otro usuario: solo su dueño puede editarla.',
     };
   }
 }
@@ -86,12 +91,23 @@ class LayerManager extends ChangeNotifier {
     return getById(_activeLayerId) ?? _layers.last;
   }
 
-  /// Whether freehand drawing or erasing is allowed on [activeLayer].
+  /// Whether freehand drawing or erasing is allowed on [activeLayer] (without
+  /// checking author-specific ownership).
   bool get canDrawOnActiveLayer => activeLayer.canDraw;
 
   /// Explains why drawing is blocked on [activeLayer], or `null` if allowed.
-  LayerDrawBlockReason? get activeLayerBlockReason {
-    final DrawingLayer layer = activeLayer;
+  LayerDrawBlockReason? get activeLayerBlockReason =>
+      blockReasonForAuthor(null);
+
+  /// Explains why [authorId] is blocked from editing [layerId] (defaults to
+  /// [activeLayer]), or `null` when editing is permitted.
+  LayerDrawBlockReason? blockReasonForAuthor(
+    String? authorId, {
+    String? layerId,
+  }) {
+    final DrawingLayer layer = layerId != null
+        ? (getById(layerId) ?? activeLayer)
+        : activeLayer;
     if (!layer.isVisible) {
       return LayerDrawBlockReason.hidden;
     }
@@ -101,8 +117,16 @@ class LayerManager extends ChangeNotifier {
     if (layer.isTemplateLayer) {
       return LayerDrawBlockReason.template;
     }
+    if (layer.isPersonal && (authorId == null || layer.ownerId != authorId)) {
+      return LayerDrawBlockReason.personalLayer;
+    }
     return null;
   }
+
+  /// Whether [authorId] is permitted to edit [layerId] (defaults to
+  /// [activeLayer]).
+  bool canAuthorEditLayer(String? authorId, {String? layerId}) =>
+      blockReasonForAuthor(authorId, layerId: layerId) == null;
 
   /// Number of regular (non-template) drawing layers currently in the stack.
   int get drawingLayerCount =>
@@ -134,7 +158,12 @@ class LayerManager extends ChangeNotifier {
   }
 
   /// Creates a new editable drawing layer on top of the stack.
-  DrawingLayer createLayer({String? name, bool select = true}) {
+  DrawingLayer createLayer({
+    String? name,
+    bool select = true,
+    String? ownerId,
+    bool isShared = true,
+  }) {
     final String layerName = name ?? 'Capa $_nextLayerCounter';
     _nextLayerCounter++;
     final DrawingLayer created = DrawingLayer(
@@ -145,6 +174,8 @@ class LayerManager extends ChangeNotifier {
       opacity: 1.0,
       order: _layers.length,
       isTemplateLayer: false,
+      ownerId: isShared ? null : ownerId,
+      isShared: isShared,
     );
     _layers.add(created);
     if (select) {
@@ -152,6 +183,93 @@ class LayerManager extends ChangeNotifier {
     }
     notifyListeners();
     return created;
+  }
+
+  /// Duplicates [layerId], creating a copy with a fresh UUID and name
+  /// `'<original> (copia)'` inserted immediately above the original layer in
+  /// z-order without mutating the original layer.
+  DrawingLayer? duplicateLayer(
+    String layerId, {
+    String? requesterAuthorId,
+    bool select = true,
+  }) {
+    final int sourceIndex = _layers.indexWhere(
+      (DrawingLayer l) => l.id == layerId,
+    );
+    if (sourceIndex < 0) {
+      return null;
+    }
+    final DrawingLayer source = _layers[sourceIndex];
+    final bool keepPersonal =
+        source.isPersonal &&
+        (requesterAuthorId == null || source.ownerId == requesterAuthorId);
+
+    final DrawingLayer copy = source.copyWith(
+      id: DrawingLayer.generateId(),
+      name: '${source.name} (copia)',
+      order: sourceIndex + 1,
+      isShared: keepPersonal ? false : true,
+      ownerId: keepPersonal ? source.ownerId : null,
+      clearOwnerId: !keepPersonal,
+    );
+
+    _layers.insert(sourceIndex + 1, copy);
+    _normalizeOrders();
+    if (select && !copy.isTemplateLayer) {
+      _activeLayerId = copy.id;
+    }
+    notifyListeners();
+    return getById(copy.id);
+  }
+
+  /// Sets whether [layerId] is shared (`isShared == true`) or personal to
+  /// [requesterAuthorId] (`isShared == false`).
+  ///
+  /// Returns `false` if [layerId] is not found, is a template layer, or is
+  /// currently a personal layer owned by another collaborator.
+  bool setLayerSharing(
+    String layerId, {
+    required bool isShared,
+    required String requesterAuthorId,
+  }) {
+    final int index = _layers.indexWhere((DrawingLayer l) => l.id == layerId);
+    if (index < 0) {
+      return false;
+    }
+    final DrawingLayer current = _layers[index];
+    if (current.isTemplateLayer) {
+      return false;
+    }
+    if (current.isPersonal && current.ownerId != requesterAuthorId) {
+      return false;
+    }
+
+    final DrawingLayer updated = isShared
+        ? current.copyWith(isShared: true, clearOwnerId: true)
+        : current.copyWith(isShared: false, ownerId: requesterAuthorId);
+    if (updated == current) {
+      return true;
+    }
+    _layers[index] = updated;
+    notifyListeners();
+    return true;
+  }
+
+  /// Toggles [layerId] between shared (`Compartida`) and personal
+  /// (`Solo mía`) for [requesterAuthorId].
+  bool toggleLayerSharing(
+    String layerId, {
+    required String requesterAuthorId,
+  }) {
+    final DrawingLayer? current = getById(layerId);
+    if (current == null) {
+      return false;
+    }
+    return setLayerSharing(
+      layerId,
+      isShared: current.isPersonal,
+      requesterAuthorId: requesterAuthorId,
+    );
   }
 
   /// Deletes the layer identified by [layerId].

@@ -549,12 +549,72 @@ class _CanvasScreenState extends State<CanvasScreen> {
 
   void _handleDeleteLayer(String layerId) {
     if (_layerManager.deleteLayer(layerId)) {
+      _selectionController.clearSelection();
       _drawingController.removeStrokesForLayer(layerId);
       _syncCoordinator.notifyLocalLayerUpdate(
         action: LayerUpdateAction.delete,
         layerId: layerId,
       );
       _autoSaveController.scheduleSave();
+    }
+  }
+
+  void _handleDuplicateLayer(String layerId) {
+    final DrawingLayer? copy = _layerManager.duplicateLayer(
+      layerId,
+      requesterAuthorId: widget.localAuthorId,
+    );
+    if (copy == null) {
+      return;
+    }
+    _selectionController.clearSelection();
+    final StrokeBatchOperation? strokeBatch = _drawingController
+        .duplicateStrokesForLayer(
+          sourceLayerId: layerId,
+          targetLayerId: copy.id,
+          authorId: widget.localAuthorId,
+        );
+    _syncCoordinator.notifyLocalLayerUpdate(
+      action: LayerUpdateAction.reorder,
+      layers: _layerManager.layers,
+    );
+    if (strokeBatch != null) {
+      _syncCoordinator.notifyLocalStrokeBatch(strokeBatch);
+    }
+    _autoSaveController.scheduleSave();
+    _showStatusNotice('Capa duplicada: ${copy.name}');
+  }
+
+  Future<void> _handleShareCurrentCanvasInRoom(String? customServerUrl) async {
+    await _autoSaveController.flushNow();
+    final SyncSessionInfo info = await _syncService.createRoom(
+      serverUrl: customServerUrl,
+    );
+    if (!mounted) {
+      return;
+    }
+    if (info.isConnected) {
+      _syncCoordinator.broadcastFullState();
+      if (info.roomCode != null) {
+        _showStatusNotice('Sala ${info.roomCode} lista para compartir');
+      }
+    }
+  }
+
+  Future<void> _handleShareProjectInRoom(String documentId) async {
+    await _openProjectById(documentId);
+    if (!mounted) {
+      return;
+    }
+    if (_syncService.sessionInfo.isConnected) {
+      _syncCoordinator.broadcastFullState();
+    } else {
+      await _handleShareCurrentCanvasInRoom(null);
+    }
+    if (mounted) {
+      setState(() {
+        _activePopover = _ActivePopover.syncSession;
+      });
     }
   }
 
@@ -630,6 +690,7 @@ class _CanvasScreenState extends State<CanvasScreen> {
             }
           },
           onDocumentDeleted: _handleProjectDeleted,
+          onShareDocumentInRoom: _handleShareProjectInRoom,
         );
       },
     );
@@ -839,7 +900,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
       ),
       _ActivePopover.layers => LayersPanel(
         layerManager: _layerManager,
+        localAuthorId: widget.localAuthorId,
         onDeleteLayer: _handleDeleteLayer,
+        onDuplicateLayer: _handleDuplicateLayer,
         onLocalLayerChanged: _handleLocalLayerChanged,
       ),
       _ActivePopover.templates => TemplatesPanel(
@@ -856,7 +919,10 @@ class _CanvasScreenState extends State<CanvasScreen> {
       _ActivePopover.syncSession => SyncSessionPanel(
         sessionInfo: _syncCoordinator.sessionInfo,
         displayName: _syncCoordinator.localDisplayName,
+        currentDocumentTitle: _currentDocumentTitle,
+        currentStrokeCount: _drawingHistory.strokes.length,
         onDisplayNameChanged: _syncCoordinator.setLocalDisplayName,
+        onShareCurrentCanvas: _handleShareCurrentCanvasInRoom,
         onCreateRoom: (String? customUrl) async {
           await _syncService.createRoom(serverUrl: customUrl);
         },
@@ -1244,6 +1310,9 @@ class _CanvasScreenState extends State<CanvasScreen> {
                             _selectionController.selectedStrokes.length,
                         transform: _selectionController.transform,
                         onConfirm: _handleConfirmSelection,
+                        onFlipHorizontal:
+                            _selectionController.toggleFlipHorizontal,
+                        onFlipVertical: _selectionController.toggleFlipVertical,
                         onDuplicate: _handleDuplicateSelection,
                         onDelete: _handleDeleteSelection,
                         onCancel: _handleCancelSelection,

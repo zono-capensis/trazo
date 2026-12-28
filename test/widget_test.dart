@@ -997,5 +997,181 @@ void main() {
         expect(find.byType(SelectionActionBar), findsNothing);
       },
     );
+
+    testWidgets(
+      'blocks editing on another user personal layer, duplicates layer with strokes, flips selection H/V, and shares local canvas in room',
+      (WidgetTester tester) async {
+        // 1. Direct DrawingCanvas permission check on another user's personal layer.
+        LayerDrawBlockReason? blockedReason;
+        final DrawingController isolatedCtrl = DrawingController();
+        final LayerManager isolatedLayers = LayerManager(
+          initialLayers: const <DrawingLayer>[
+            DrawingLayer(
+              id: DrawingLayer.defaultLayerId,
+              name: 'Capa de Ana',
+              order: 0,
+              ownerId: 'ana-tab',
+              isShared: false,
+            ),
+          ],
+        );
+        addTearDown(() {
+          isolatedCtrl.dispose();
+          isolatedLayers.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DrawingCanvas(
+                controller: isolatedCtrl,
+                layerManager: isolatedLayers,
+                authorId: 'lenovo-tab',
+                stylusOnly: true,
+                onDrawBlocked: (LayerDrawBlockReason r) => blockedReason = r,
+              ),
+            ),
+          ),
+        );
+
+        final TestGesture blockedStylus = await tester.startGesture(
+          const Offset(200, 200),
+          kind: PointerDeviceKind.stylus,
+        );
+        await blockedStylus.moveTo(const Offset(260, 230));
+        await blockedStylus.up();
+        await tester.pump();
+
+        expect(isolatedCtrl.strokes, isEmpty);
+        expect(blockedReason, equals(LayerDrawBlockReason.personalLayer));
+
+        // 2. Full TrazoApp: draw stroke, flip H via SelectionActionBar,
+        //    toggle personal/shared + duplicate layer, and share canvas in room.
+        final InMemoryCanvasRepository repository = InMemoryCanvasRepository();
+        final OfflineSyncQueue offlineQueue = OfflineSyncQueue();
+        final InMemorySyncHub hub = InMemorySyncHub();
+        final InMemorySyncService hostSync = InMemorySyncService(
+          localAuthorId: 'samsung-tab',
+          hub: hub,
+        );
+        final InMemorySyncService guestSync = InMemorySyncService(
+          localAuthorId: 'lenovo-tab',
+          hub: hub,
+        );
+        final DrawingController guestCtrl = DrawingController(
+          defaultAuthorId: 'lenovo-tab',
+        );
+        final LayerManager guestLayers = LayerManager();
+        final CanvasSyncCoordinator guestCoord = CanvasSyncCoordinator(
+          syncService: guestSync,
+          drawingController: guestCtrl,
+          layerManager: guestLayers,
+        );
+        addTearDown(() async {
+          guestCoord.dispose();
+          guestCtrl.dispose();
+          guestLayers.dispose();
+          await guestSync.dispose();
+          await hostSync.dispose();
+          offlineQueue.dispose();
+        });
+
+        await tester.pumpWidget(
+          TrazoApp(
+            localAuthorId: 'samsung-tab',
+            canvasRepository: repository,
+            offlineSyncQueue: offlineQueue,
+            syncService: hostSync,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        DrawingCanvas canvasWidget() =>
+            tester.widget<DrawingCanvas>(find.byType(DrawingCanvas));
+
+        // Draw asymmetric diagonal stroke from (200, 240) to (280, 280).
+        final TestGesture strokeDraw = await tester.startGesture(
+          const Offset(200, 240),
+          kind: PointerDeviceKind.stylus,
+        );
+        await strokeDraw.moveTo(const Offset(280, 280));
+        await strokeDraw.up();
+        await tester.pump();
+
+        final double x0Before =
+            canvasWidget().controller!.strokes.first.points.first.x;
+        final double x1Before =
+            canvasWidget().controller!.strokes.first.points.last.x;
+        expect(x0Before, lessThan(x1Before));
+
+        // Select stroke with Lasso and flip horizontally.
+        await tester.ensureVisible(find.byKey(const Key('tool_lasso_button')));
+        await tester.tap(find.byKey(const Key('tool_lasso_button')));
+        await tester.pump();
+
+        final TestGesture lasso = await tester.startGesture(
+          const Offset(160, 200),
+          kind: PointerDeviceKind.stylus,
+        );
+        await lasso.moveTo(const Offset(320, 200));
+        await lasso.moveTo(const Offset(320, 320));
+        await lasso.moveTo(const Offset(160, 320));
+        await lasso.up();
+        await tester.pump(const Duration(milliseconds: 40));
+
+        await tester.tap(find.byKey(const Key('selection_flip_h_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+        await tester.tap(find.byKey(const Key('selection_confirm_button')));
+        await tester.pump(const Duration(milliseconds: 40));
+
+        // After horizontal flip, first point's X is now greater than last point's X!
+        final double x0After =
+            canvasWidget().controller!.strokes.first.points.first.x;
+        final double x1After =
+            canvasWidget().controller!.strokes.first.points.last.x;
+        expect(x0After, greaterThan(x1After));
+
+        // Open LayersPanel: toggle personal ("Solo mía") and duplicate layer.
+        await tester.ensureVisible(find.byKey(const Key('layers_panel_button')));
+        await tester.tap(find.byKey(const Key('layers_panel_button')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(
+            const Key('layer_share_toggle_${DrawingLayer.defaultLayerId}'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Solo mía'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('duplicate_layer_button')));
+        await tester.pumpAndSettle();
+        expect(canvasWidget().layerManager!.layers, hasLength(2));
+        expect(canvasWidget().controller!.strokes, hasLength(2));
+        expect(find.text('Capa 1 (copia)'), findsOneWidget);
+
+        // Open SyncSessionPanel and share current local canvas in a room.
+        await tester.ensureVisible(find.byKey(const Key('sync_session_button')));
+        await tester.tap(find.byKey(const Key('sync_session_button')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('share_canvas_in_room_button')));
+        await tester.pumpAndSettle();
+
+        final String code = hostSync.sessionInfo.roomCode!;
+        await guestSync.joinRoom(
+          roomCode: code,
+          serverUrl: hostSync.sessionInfo.serverUrl!,
+        );
+        await tester.pump(const Duration(milliseconds: 60));
+
+        // Second tablet receives both layers (including personal ownership) and both strokes!
+        expect(guestLayers.layers, hasLength(2));
+        expect(guestCtrl.strokes, hasLength(2));
+
+        // Advance past status notice auto-dismiss timer cleanly.
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
   });
 }

@@ -23,13 +23,18 @@ class DrawingLayer {
     required this.order,
     this.isTemplateLayer = false,
     this.template,
+    this.ownerId,
+    this.isShared = true,
   }) : assert(opacity >= 0.0 && opacity <= 1.0),
        assert(order >= 0);
 
-  /// Deserializes a [DrawingLayer] from a JSON map.
+  /// Deserializes a [DrawingLayer] from a JSON map (backward-compatible with
+  /// legacy documents missing `alphaLock`, `blendMode`, `ownerId`, or
+  /// `isShared`).
   factory DrawingLayer.fromJson(Map<String, dynamic> json) {
     final Object? rawTemplate = json['template'];
     final Object? rawBlendMode = json['blendMode'];
+    final Object? rawOwnerId = json['ownerId'];
     return DrawingLayer(
       id: json['id'] as String,
       name: json['name'] as String,
@@ -45,6 +50,8 @@ class DrawingLayer {
       template: rawTemplate is Map
           ? CanvasTemplate.fromJson(Map<String, dynamic>.from(rawTemplate))
           : null,
+      ownerId: rawOwnerId is String ? rawOwnerId : null,
+      isShared: (json['isShared'] as bool?) ?? true,
     );
   }
 
@@ -111,8 +118,32 @@ class DrawingLayer {
   /// `true`.
   final CanvasTemplate? template;
 
-  /// Whether strokes can currently be drawn or erased on this layer.
+  /// Optional owner `authorId` when this layer is personal (`null` = shared).
+  final String? ownerId;
+
+  /// Whether all participants in a collaborative room can edit this layer
+  /// (`true` by default). When `false` and [ownerId] is non-null, only that
+  /// author may draw, erase, fill, or transform strokes on this layer.
+  final bool isShared;
+
+  /// Whether this layer is restricted to a single owner ([ownerId]).
+  bool get isPersonal => !isShared && ownerId != null;
+
+  /// Whether strokes can currently be drawn or erased on this layer (ignoring
+  /// author ownership).
   bool get canDraw => isVisible && !isLocked && !isTemplateLayer;
+
+  /// Whether [authorId] is permitted to edit (draw, erase, fill, transform) on
+  /// this layer.
+  bool canBeEditedBy(String? authorId) {
+    if (!canDraw) {
+      return false;
+    }
+    if (isPersonal) {
+      return authorId != null && authorId == ownerId;
+    }
+    return true;
+  }
 
   /// Returns a copy of this layer with specified fields replaced.
   DrawingLayer copyWith({
@@ -127,6 +158,9 @@ class DrawingLayer {
     bool? isTemplateLayer,
     CanvasTemplate? template,
     bool clearTemplate = false,
+    String? ownerId,
+    bool clearOwnerId = false,
+    bool? isShared,
   }) {
     return DrawingLayer(
       id: id ?? this.id,
@@ -139,6 +173,8 @@ class DrawingLayer {
       order: order ?? this.order,
       isTemplateLayer: isTemplateLayer ?? this.isTemplateLayer,
       template: clearTemplate ? null : (template ?? this.template),
+      ownerId: clearOwnerId ? null : (ownerId ?? this.ownerId),
+      isShared: isShared ?? this.isShared,
     );
   }
 
@@ -155,6 +191,8 @@ class DrawingLayer {
       'order': order,
       'isTemplateLayer': isTemplateLayer,
       if (template != null) 'template': template!.toJson(),
+      'ownerId': ?ownerId,
+      'isShared': isShared,
     };
   }
 
@@ -173,7 +211,9 @@ class DrawingLayer {
         other.opacity == opacity &&
         other.order == order &&
         other.isTemplateLayer == isTemplateLayer &&
-        other.template == template;
+        other.template == template &&
+        other.ownerId == ownerId &&
+        other.isShared == isShared;
   }
 
   @override
@@ -188,6 +228,8 @@ class DrawingLayer {
     order,
     isTemplateLayer,
     template,
+    ownerId,
+    isShared,
   );
 
   @override
@@ -195,6 +237,7 @@ class DrawingLayer {
     return 'DrawingLayer(id: $id, name: $name, isVisible: $isVisible, '
         'isLocked: $isLocked, alphaLock: $alphaLock, '
         'blendMode: ${blendMode.name}, opacity: $opacity, order: $order, '
-        'isTemplateLayer: $isTemplateLayer, template: $template)';
+        'isTemplateLayer: $isTemplateLayer, template: $template, '
+        'ownerId: $ownerId, isShared: $isShared)';
   }
 }

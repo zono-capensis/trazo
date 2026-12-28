@@ -15,6 +15,7 @@ class ProjectsGalleryDialog extends StatefulWidget {
     required this.onOpenDocument,
     required this.onDocumentRenamed,
     required this.onDocumentDeleted,
+    this.onShareDocumentInRoom,
   });
 
   /// Repository supplying lightweight project summaries and CRUD operations.
@@ -34,6 +35,10 @@ class ProjectsGalleryDialog extends StatefulWidget {
 
   /// Called after a project is successfully deleted.
   final Future<void> Function(String documentId) onDocumentDeleted;
+
+  /// Optional callback opening [documentId] (if needed) and sharing it in a
+  /// new real-time collaborative room with `full_state_sync`.
+  final Future<void> Function(String documentId)? onShareDocumentInRoom;
 
   @override
   State<ProjectsGalleryDialog> createState() => _ProjectsGalleryDialogState();
@@ -73,6 +78,16 @@ class _ProjectsGalleryDialogState extends State<ProjectsGalleryDialog> {
     if (mounted) {
       Navigator.of(context).pop();
     }
+  }
+
+  Future<void> _handleShareInRoom(String documentId) async {
+    final Future<void> Function(String documentId)? callback =
+        widget.onShareDocumentInRoom;
+    if (callback == null) {
+      return;
+    }
+    Navigator.of(context).pop();
+    await callback(documentId);
   }
 
   Future<void> _handleRename(CanvasDocumentSummary summary) async {
@@ -324,6 +339,16 @@ class _ProjectsGalleryDialogState extends State<ProjectsGalleryDialog> {
                                         ],
                                       ),
                                     ),
+                                    if (widget.onShareDocumentInRoom != null)
+                                      IconButton(
+                                        key: Key('share_project_${doc.id}'),
+                                        tooltip:
+                                            'Compartir este lienzo en sala',
+                                        iconSize: 18,
+                                        onPressed: () =>
+                                            _handleShareInRoom(doc.id),
+                                        icon: const Icon(Icons.wifi_tethering),
+                                      ),
                                     IconButton(
                                       key: Key('rename_project_${doc.id}'),
                                       tooltip: 'Renombrar',

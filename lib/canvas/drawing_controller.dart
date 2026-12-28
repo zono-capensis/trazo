@@ -313,6 +313,20 @@ class DrawingController {
     _history.recordStrokeBatch(operation);
   }
 
+  /// Duplicates all visible strokes from [sourceLayerId] onto [targetLayerId]
+  /// with fresh UUIDs and returns the recorded [StrokeBatchOperation] (if any).
+  StrokeBatchOperation? duplicateStrokesForLayer({
+    required String sourceLayerId,
+    required String targetLayerId,
+    String? authorId,
+  }) {
+    return _history.duplicateStrokesForLayer(
+      sourceLayerId: sourceLayerId,
+      targetLayerId: targetLayerId,
+      authorId: authorId,
+    );
+  }
+
   /// Undoes the most recent stroke or fill for [authorId].
   HistoryOperationOutcome? undoOperation({String? authorId}) =>
       _history.undoOperation(authorId: authorId);

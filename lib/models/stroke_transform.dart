@@ -19,6 +19,8 @@ class StrokeTransform {
     this.translateY = 0.0,
     this.scale = 1.0,
     this.rotation = 0.0,
+    this.flipHorizontal = false,
+    this.flipVertical = false,
   }) : assert(scale > 0.0);
 
   /// Creates an identity transform anchored at [pivot].
@@ -35,6 +37,8 @@ class StrokeTransform {
       translateY: (json['translateY'] as num).toDouble(),
       scale: (json['scale'] as num).toDouble().clamp(minScale, maxScale),
       rotation: (json['rotation'] as num).toDouble(),
+      flipHorizontal: (json['flipHorizontal'] as bool?) ?? false,
+      flipVertical: (json['flipVertical'] as bool?) ?? false,
     );
   }
 
@@ -68,6 +72,12 @@ class StrokeTransform {
   /// Clockwise rotation angle in radians around the translated pivot.
   final double rotation;
 
+  /// Mirrors points horizontally across the selection center.
+  final bool flipHorizontal;
+
+  /// Mirrors points vertically across the selection center.
+  final bool flipVertical;
+
   /// Original pivot as a Flutter [Offset].
   Offset get pivot => Offset(pivotX, pivotY);
 
@@ -82,12 +92,20 @@ class StrokeTransform {
       translateX.abs() < 1e-4 &&
       translateY.abs() < 1e-4 &&
       (scale - 1.0).abs() < 1e-4 &&
-      rotation.abs() < 1e-4;
+      rotation.abs() < 1e-4 &&
+      !flipHorizontal &&
+      !flipVertical;
 
-  /// Maps a scene-space [point] through scale -> rotate -> translate.
+  /// Maps a scene-space [point] through scale -> flip -> rotate -> translate.
   Offset transformPoint(Offset point) {
-    final double dx = (point.dx - pivotX) * scale;
-    final double dy = (point.dy - pivotY) * scale;
+    double dx = (point.dx - pivotX) * scale;
+    double dy = (point.dy - pivotY) * scale;
+    if (flipHorizontal) {
+      dx = -dx;
+    }
+    if (flipVertical) {
+      dy = -dy;
+    }
     final double cosA = math.cos(rotation);
     final double sinA = math.sin(rotation);
     return Offset(
@@ -103,8 +121,14 @@ class StrokeTransform {
     final double ty = point.dy - (pivotY + translateY);
     final double cosA = math.cos(-rotation);
     final double sinA = math.sin(-rotation);
-    final double rx = (tx * cosA) - (ty * sinA);
-    final double ry = (tx * sinA) + (ty * cosA);
+    double rx = (tx * cosA) - (ty * sinA);
+    double ry = (tx * sinA) + (ty * cosA);
+    if (flipHorizontal) {
+      rx = -rx;
+    }
+    if (flipVertical) {
+      ry = -ry;
+    }
     final double invScale = 1.0 / scale;
     return Offset(pivotX + (rx * invScale), pivotY + (ry * invScale));
   }
@@ -145,6 +169,8 @@ class StrokeTransform {
     double? translateY,
     double? scale,
     double? rotation,
+    bool? flipHorizontal,
+    bool? flipVertical,
   }) {
     return StrokeTransform(
       pivotX: pivotX ?? this.pivotX,
@@ -153,6 +179,8 @@ class StrokeTransform {
       translateY: translateY ?? this.translateY,
       scale: (scale ?? this.scale).clamp(minScale, maxScale),
       rotation: rotation ?? this.rotation,
+      flipHorizontal: flipHorizontal ?? this.flipHorizontal,
+      flipVertical: flipVertical ?? this.flipVertical,
     );
   }
 
@@ -165,6 +193,8 @@ class StrokeTransform {
       'translateY': translateY,
       'scale': scale,
       'rotation': rotation,
+      'flipHorizontal': flipHorizontal,
+      'flipVertical': flipVertical,
     };
   }
 
@@ -179,17 +209,28 @@ class StrokeTransform {
         other.translateX == translateX &&
         other.translateY == translateY &&
         other.scale == scale &&
-        other.rotation == rotation;
+        other.rotation == rotation &&
+        other.flipHorizontal == flipHorizontal &&
+        other.flipVertical == flipVertical;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(pivotX, pivotY, translateX, translateY, scale, rotation);
+  int get hashCode => Object.hash(
+    pivotX,
+    pivotY,
+    translateX,
+    translateY,
+    scale,
+    rotation,
+    flipHorizontal,
+    flipVertical,
+  );
 
   @override
   String toString() {
     return 'StrokeTransform(pivot: ($pivotX, $pivotY), '
         'translate: ($translateX, $translateY), '
-        'scale: $scale, rotation: $rotation)';
+        'scale: $scale, rotation: $rotation, '
+        'flipH: $flipHorizontal, flipV: $flipVertical)';
   }
 }

@@ -617,7 +617,9 @@ class _DrawingCanvasState extends State<DrawingCanvas>
   void _startDrawingWithEvent(PointerDownEvent event) {
     final LayerManager? manager = widget.layerManager;
     if (manager != null) {
-      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      final LayerDrawBlockReason? reason = manager.blockReasonForAuthor(
+        widget.authorId,
+      );
       if (reason != null) {
         widget.onDrawBlocked?.call(reason);
         return;
@@ -677,7 +679,9 @@ class _DrawingCanvasState extends State<DrawingCanvas>
     }
     final LayerManager? manager = widget.layerManager;
     if (manager != null) {
-      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      final LayerDrawBlockReason? reason = manager.blockReasonForAuthor(
+        widget.authorId,
+      );
       if (reason != null) {
         widget.onDrawBlocked?.call(reason);
         return;
@@ -895,7 +899,9 @@ class _DrawingCanvasState extends State<DrawingCanvas>
   void _startLassoOrTransformWithEvent(PointerDownEvent event) {
     final LayerManager? manager = widget.layerManager;
     if (manager != null) {
-      final LayerDrawBlockReason? reason = manager.activeLayerBlockReason;
+      final LayerDrawBlockReason? reason = manager.blockReasonForAuthor(
+        widget.authorId,
+      );
       if (reason != null) {
         widget.onDrawBlocked?.call(reason);
         return;

@@ -895,7 +895,10 @@ class LassoOverlayPainter extends CustomPainter {
       transform.pivotY + transform.translateY,
     );
     canvas.rotate(transform.rotation);
-    canvas.scale(transform.scale, transform.scale);
+    canvas.scale(
+      transform.flipHorizontal ? -transform.scale : transform.scale,
+      transform.flipVertical ? -transform.scale : transform.scale,
+    );
     canvas.translate(-transform.pivotX, -transform.pivotY);
 
     final double layerOpacity = strokes.isNotEmpty

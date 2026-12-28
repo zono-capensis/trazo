@@ -19,6 +19,8 @@ class SelectionActionBar extends StatelessWidget {
     required this.onDuplicate,
     required this.onDelete,
     required this.onCancel,
+    this.onFlipHorizontal,
+    this.onFlipVertical,
   });
 
   /// Number of strokes currently selected.
@@ -38,6 +40,12 @@ class SelectionActionBar extends StatelessWidget {
 
   /// Cancels any uncommitted transform and clears selection.
   final VoidCallback onCancel;
+
+  /// Mirrors the active selection horizontally across its center.
+  final VoidCallback? onFlipHorizontal;
+
+  /// Mirrors the active selection vertically across its center.
+  final VoidCallback? onFlipVertical;
 
   @override
   Widget build(BuildContext context) {
@@ -90,6 +98,26 @@ class SelectionActionBar extends StatelessWidget {
               accent: colors.primary,
               onTap: onConfirm,
             ),
+            if (onFlipHorizontal != null) ...<Widget>[
+              const SizedBox(width: 4),
+              _SelectionActionButton(
+                buttonKey: const Key('selection_flip_h_button'),
+                icon: Icons.flip,
+                label: 'Voltear H',
+                accent: transform.flipHorizontal ? colors.primary : null,
+                onTap: onFlipHorizontal!,
+              ),
+            ],
+            if (onFlipVertical != null) ...<Widget>[
+              const SizedBox(width: 4),
+              _SelectionActionButton(
+                buttonKey: const Key('selection_flip_v_button'),
+                icon: Icons.swap_vert,
+                label: 'Voltear V',
+                accent: transform.flipVertical ? colors.primary : null,
+                onTap: onFlipVertical!,
+              ),
+            ],
             const SizedBox(width: 4),
             _SelectionActionButton(
               buttonKey: const Key('selection_duplicate_button'),

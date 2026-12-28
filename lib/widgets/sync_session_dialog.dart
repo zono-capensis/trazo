@@ -22,6 +22,9 @@ class SyncSessionPanel extends StatefulWidget {
     required this.onCreateRoom,
     required this.onJoinRoom,
     required this.onDisconnect,
+    this.currentDocumentTitle,
+    this.currentStrokeCount = 0,
+    this.onShareCurrentCanvas,
   });
 
   /// Current real-time session connection state.
@@ -41,6 +44,16 @@ class SyncSessionPanel extends StatefulWidget {
 
   /// Called when the user taps "Desconectar".
   final Future<void> Function() onDisconnect;
+
+  /// Optional title of the currently open local canvas document.
+  final String? currentDocumentTitle;
+
+  /// Number of committed strokes in the currently open local canvas.
+  final int currentStrokeCount;
+
+  /// Optional callback converting the current local canvas into a shared room
+  /// and broadcasting `full_state_sync` immediately.
+  final Future<void> Function(String? customServerUrl)? onShareCurrentCanvas;
 
   @override
   State<SyncSessionPanel> createState() => _SyncSessionPanelState();
@@ -88,6 +101,23 @@ class _SyncSessionPanelState extends State<SyncSessionPanel> {
     try {
       final String customUrl = _hostUrlController.text.trim();
       await widget.onCreateRoom(customUrl.isEmpty ? null : customUrl);
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _handleShareCurrentCanvas() async {
+    final Future<void> Function(String? customServerUrl)? callback =
+        widget.onShareCurrentCanvas;
+    if (_busy || callback == null) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final String customUrl = _hostUrlController.text.trim();
+      await callback(customUrl.isEmpty ? null : customUrl);
     } finally {
       if (mounted) {
         setState(() => _busy = false);
@@ -380,12 +410,42 @@ class _SyncSessionPanelState extends State<SyncSessionPanel> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                FilledButton.icon(
-                  key: const Key('create_room_button'),
-                  onPressed: _busy ? null : _handleCreate,
-                  icon: const Icon(Icons.wifi_tethering, size: 17),
-                  label: const Text('Crear sala'),
-                ),
+                if (widget.onShareCurrentCanvas != null) ...<Widget>[
+                  FilledButton.icon(
+                    key: const Key('share_canvas_in_room_button'),
+                    onPressed: _busy ? null : _handleShareCurrentCanvas,
+                    icon: const Icon(Icons.cast_connected_outlined, size: 17),
+                    label: Text(
+                      widget.currentDocumentTitle != null
+                          ? 'Compartir este lienzo en sala'
+                          : 'Compartir lienzo actual en sala',
+                    ),
+                  ),
+                  if (widget.currentDocumentTitle != null) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Text(
+                      '${widget.currentDocumentTitle} · '
+                      '${widget.currentStrokeCount == 1 ? '1 trazo' : '${widget.currentStrokeCount} trazos'}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 6),
+                  OutlinedButton.icon(
+                    key: const Key('create_room_button'),
+                    onPressed: _busy ? null : _handleCreate,
+                    icon: const Icon(Icons.wifi_tethering, size: 17),
+                    label: const Text('Crear sala'),
+                  ),
+                ] else
+                  FilledButton.icon(
+                    key: const Key('create_room_button'),
+                    onPressed: _busy ? null : _handleCreate,
+                    icon: const Icon(Icons.wifi_tethering, size: 17),
+                    label: const Text('Crear sala'),
+                  ),
 
                 const SizedBox(height: 12),
                 Divider(
